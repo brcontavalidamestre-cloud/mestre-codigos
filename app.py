@@ -253,7 +253,7 @@ JMP_EMAIL_PASS_2  = os.environ.get("JMP_EMAIL_PASS_2", "Mestre13579@#")
 MASTER_EXTRA_IMAP_SERVER = os.environ.get("MASTER_EXTRA_IMAP_SERVER", "imap.hostinger.com")
 MASTER_EXTRA_IMAP_PORT   = int(os.environ.get("MASTER_EXTRA_IMAP_PORT", 993))
 MASTER_EXTRA_EMAIL_USER  = os.environ.get("MASTER_EXTRA_EMAIL_USER", "margos@outlok.space")
-MASTER_EXTRA_EMAIL_PASS  = os.environ.get("MASTER_EXTRA_EMAIL_PASS", "Fisica10a@")
+MASTER_EXTRA_EMAIL_PASS  = os.environ.get("MASTER_EXTRA_EMAIL_PASS", "Flamen2026@a")
 # 2) Caixa codigo@mundial.log.br mantida também no mestre com a senha nova
 MASTER_EXTRA2_IMAP_SERVER = os.environ.get("MASTER_EXTRA2_IMAP_SERVER", "gtxm1300.siteground.biz")
 MASTER_EXTRA2_IMAP_PORT   = int(os.environ.get("MASTER_EXTRA2_IMAP_PORT", 993))
@@ -458,7 +458,7 @@ def get_imap_accounts():
                 "server": "imap.hostinger.com",
                 "port": 993,
                 "user": "margos@outlok.space",
-                "password": "Fisica10a@",
+                "password": "Flamen2026@a",
             })
     # Caixa dedicada da consulta de códigos na Render (mundial.log.br / SiteGround)
     try:
