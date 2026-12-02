@@ -15,7 +15,8 @@ import hmac
 import hashlib
 from datetime import timedelta
 from store_guest import (guest_store_enabled, new_guest_fields, guest_order_id,
-    guest_order_allowed, public_delivery_fields, store_delivery_lock, register_store_guest)
+    guest_order_allowed, public_delivery_fields, store_delivery_lock, register_store_guest,
+    access_expires_at, access_active, ACCESS_DAYS, DAY_SECONDS)
 
 app = Flask(__name__, static_folder='static')
 CORS(app)
@@ -6324,6 +6325,12 @@ def mark_order_paid_and_deliver(order_id):
     stock_item = get_next_stock_item(order.get("product_id"))
     order["status"]  = "paid"
     order["paid_at"] = int(time.time())
+    # Prazo de uso: 30 dias contados do pagamento. Fica gravado no pedido para
+    # que o suporte (troca de login) herde os dias restantes sem reiniciar.
+    if not order.get("access_started_at"):
+        order["access_started_at"] = order["paid_at"]
+    if not order.get("access_expires_at"):
+        order["access_expires_at"] = order["access_started_at"] + ACCESS_DAYS * DAY_SECONDS
     if stock_item:
         order["delivered_email"]    = stock_item.get("email")
         order["delivered_password"] = stock_item.get("password")

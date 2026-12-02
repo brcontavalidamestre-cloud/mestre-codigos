@@ -25,7 +25,9 @@ from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, abort, jsonify, request, session
 
-from store_guest import guest_order_allowed, public_delivery_fields
+from store_guest import (guest_order_allowed, public_delivery_fields,
+                         access_expires_at, access_days_left, access_active,
+                         ACCESS_DAYS, DAY_SECONDS)
 
 STORE_HOST = 'lojamestre.onrender.com'
 SUPPORT_FILE_NAME = 'stock_suporte.json'
@@ -35,7 +37,16 @@ MESSAGE_NO_ORDER = ('Não encontramos uma compra sua com este email neste navega
                     'Use o mesmo navegador da compra ou fale com o vendedor.')
 
 WINDOW_SECONDS = 900
-WINDOW_LIMIT = 3
+WINDOW_LIMIT = 10
+
+# Direito de suporte: 30 dias contados da data do pagamento, a mesma âncora do
+# prazo de uso (ACCESS_DAYS em store_guest). A âncora NUNCA é reiniciada — cada
+# troca herda os dias que faltam do login anterior, então o cliente pode trocar
+# quantas vezes precisar dentro do mês, mas sempre com o mesmo prazo final.
+MESSAGE_OUT_OF_WINDOW = ('O prazo de %d dias do suporte desta compra já terminou. '
+                         'Fale com o vendedor para renovar o acesso.') % ACCESS_DAYS
+MESSAGE_OLD_EMAIL = ('Este email não é mais a conta atual do seu acesso — ele já foi '
+                     'trocado. Informe o email que você recebeu na última troca.')
 
 _lock = threading.RLock()
 _recent = {}
@@ -127,6 +138,13 @@ def format_support(order, previous_email, new_email, when):
     """
     def clean(value, limit=120):
         return _bit(value)[:limit] or 'Não informado'
+
+    expires = access_expires_at(order)
+    days_left = access_days_left(order, when)
+    if expires and days_left is not None:
+        prazo = '%s (restam %d dia%s)' % (_brt(expires), days_left, '' if days_left == 1 else 's')
+    else:
+        prazo = 'Não informado'
     return '\n'.join([
         '🛠️ NOVO SUPORTE — LOJA MESTRE',
         'Pedido: ' + clean(order.get('id')),
@@ -135,6 +153,7 @@ def format_support(order, previous_email, new_email, when):
         'Conta antiga (com problema): ' + clean(previous_email),
         'Conta nova enviada: ' + clean(new_email),
         'Data do suporte: ' + _brt(when) + ' (Brasília)',
+        'Prazo do acesso (não reinicia na troca): ' + prazo,
         'Histórico: https://lojamestre.onrender.com/admin/telegram-vendas',
     ])
 
@@ -188,6 +207,24 @@ def register_store_support(app, data_dir, load_orders, save_orders,
         found.sort(key=lambda order: order.get('paid_at') or order.get('created_at') or 0, reverse=True)
         return found
 
+    def _was_previous_email(order, target, order_id):
+        """O cliente informou uma conta que já foi trocada por um suporte anterior?"""
+        if not isinstance(order, dict):
+            return False
+        if order_id and order.get('id') != order_id:
+            return False
+        if order.get('status') != 'paid' or order.get('delivery_mode') != 'direct-link':
+            return False
+        history = order.get('support_requests')
+        if not isinstance(history, list):
+            return False
+        # Só revela o histórico para quem comprovou ser o dono do pedido.
+        if not guest_order_allowed(order):
+            return False
+        target = _clean(target).lower()
+        return any(isinstance(e, dict) and _clean(e.get('previous_email')).lower() == target
+                   for e in history)
+
     def mark_old_stock_item(product_id, order_id, when):
         stock = load_stock()
         changed = False
@@ -216,8 +253,19 @@ def register_store_support(app, data_dir, load_orders, save_orders,
         orders = load_orders()
         matches = candidates_for(orders, current_email, order_id)
         if not matches:
+            # Email já trocado? Avisa em vez do genérico "compra não encontrada".
+            if any(_was_previous_email(o, current_email, order_id) for o in orders
+                   if isinstance(o, dict)):
+                return jsonify(success=False, message=MESSAGE_OLD_EMAIL, code='email_antigo'), 404
             return jsonify(success=False, message=MESSAGE_NO_ORDER), 404
         order = matches[0]
+
+        # Prazo: 30 dias contados da compra. Passou disso, não há troca.
+        if not access_active(order):
+            return jsonify(success=False, message=MESSAGE_OUT_OF_WINDOW,
+                           code='fora_do_prazo',
+                           access_expires_at=access_expires_at(order),
+                           access_days_left=0), 403
 
         if order.get('support_pending'):
             return jsonify(success=False, message='Este pedido já está em atendimento de suporte.'), 409
@@ -296,6 +344,7 @@ def register_store_support(app, data_dir, load_orders, save_orders,
             notified = False
 
         payload = public_delivery_fields(order)
+        expires = access_expires_at(order)
         return jsonify(success=True, order_id=order.get('id'),
                        product_name=order.get('product_name'),
                        previous_email=previous_email,
@@ -305,6 +354,9 @@ def register_store_support(app, data_dir, load_orders, save_orders,
                        delivered_code_link=payload.get('delivered_code_link'),
                        support_at=when, support_at_label=_brt(when),
                        support_source=source, telegram_notified=notified,
+                       access_expires_at=expires,
+                       access_days_left=access_days_left(order),
+                       access_expires_label=_brt(expires) if expires else '',
                        message='Link anterior cancelado. Enviamos um novo login e um novo link.')
 
     # ── Admin: dedicated support stock ──────────────────────────────────────

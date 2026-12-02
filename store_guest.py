@@ -7,6 +7,7 @@ import os
 import re
 import secrets
 import threading
+import time
 from contextlib import contextmanager
 from functools import wraps
 from flask import abort, jsonify, request, session
@@ -14,6 +15,52 @@ from flask import abort, jsonify, request, session
 STORE_HOST = 'lojamestre.onrender.com'
 CENTRAL_HOST = 'consulta-codigos-jr7z.onrender.com'
 _lock = threading.RLock()
+
+# Direito de uso do acesso: 30 dias contados da compra. Trocar o login pelo
+# suporte NÃO reinicia o prazo — o novo email herda os dias que faltam.
+ACCESS_DAYS = max(1, int(os.environ.get('LOJA_ACCESS_DAYS', '30') or 30))
+DAY_SECONDS = 86400
+
+
+def _stamp(value):
+    try:
+        return max(0, int(float(value or 0)))
+    except (TypeError, ValueError, OverflowError):
+        return 0
+
+
+def access_anchor(order):
+    """Data que inicia o prazo do acesso (primeira compra paga do pedido)."""
+    for key in ('access_started_at', 'paid_at', 'created_at'):
+        value = _stamp((order or {}).get(key))
+        if value:
+            return value
+    return 0
+
+
+def access_expires_at(order):
+    """Fim do prazo. Um valor gravado no pedido sempre prevalece."""
+    explicit = _stamp((order or {}).get('access_expires_at'))
+    if explicit:
+        return explicit
+    anchor = access_anchor(order)
+    return anchor + ACCESS_DAYS * DAY_SECONDS if anchor else 0
+
+
+def access_days_left(order, now=None):
+    """Dias inteiros restantes (0 quando o prazo já acabou)."""
+    expires = access_expires_at(order)
+    if not expires:
+        return None
+    remaining = expires - int(now if now is not None else time.time())
+    return max(0, -(-remaining // DAY_SECONDS))
+
+
+def access_active(order, now=None):
+    expires = access_expires_at(order)
+    if not expires:
+        return True
+    return int(now if now is not None else time.time()) < expires
 
 
 def guest_store_enabled():
@@ -65,7 +112,20 @@ def public_delivery_fields(order):
         return {}
     link = delivery_link(order)
     return {'delivered_code_link': link, 'delivery_mode': 'direct-link',
-            'code_link_pending': order.get('status') == 'paid' and bool(order.get('delivered_email')) and not link}
+            'code_link_pending': order.get('status') == 'paid' and bool(order.get('delivered_email')) and not link,
+            **public_access_fields(order)}
+
+
+def public_access_fields(order):
+    """Prazo de uso do acesso exposto ao cliente (30 dias da compra)."""
+    if (order or {}).get('delivery_mode') != 'direct-link':
+        return {}
+    expires = access_expires_at(order)
+    if not expires:
+        return {}
+    return {'access_expires_at': expires,
+            'access_days_left': access_days_left(order),
+            'access_active': access_active(order)}
 
 
 def store_delivery_lock(data_dir):

@@ -1400,6 +1400,9 @@
         <section class="platforms-section" style="padding:22px 24px;">
           <div class="section-title" style="margin-bottom:8px">✦ Suporte ✦</div>
           <p class="section-subtitle" style="margin-bottom:14px">A conta que você recebeu está com problema? Envie o email dela abaixo. Cancelamos o link antigo e enviamos um login novo com um novo link de consulta. Atendimento no mesmo navegador da compra.</p>
+          <div style="background:rgba(245,158,11,0.10);border-left:3px solid var(--gold);padding:10px 12px;border-radius:8px;font-size:0.8rem;color:var(--gold-light);margin-bottom:14px">
+            ⏳ Troca de login disponível nos <strong>30 dias</strong> após a compra. Você pode trocar quantas vezes precisar no período, mas o prazo final <strong>não é renovado</strong> — o login novo herda os dias restantes do anterior.
+          </div>
           <div class="form-group">
             <label class="form-label" for="sup-email">✉ Email da conta com problema</label>
             <input type="email" id="sup-email" class="form-input" placeholder="conta-recebida@exemplo.com"
@@ -3310,6 +3313,18 @@
       return '<div class="credential-row"><div><div class="label">LINK PARA OS CÓDIGOS</div><a class="delivery-code-link" href="'+link+'" target="_blank" rel="noopener noreferrer" style="display:inline-block;margin:10px 0;color:#c4b5fd;font-weight:700">🔐 Consultar códigos desta conta</a><textarea class="selectable-value" readonly onclick="this.focus();this.select();">'+link+'</textarea></div><button onclick="selectRowValue(this)">✂️ Selecionar</button></div>';
     }
     function deliveryCombinedText(data){return 'Email: '+(data.delivered_email||'')+'\nSenha: '+(data.delivered_password||'')+(data.delivered_code_link?'\nLink dos códigos: '+data.delivered_code_link:'');}
+    // Prazo do acesso: 30 dias da compra. A troca de login herda os dias restantes.
+    function accessPeriodHtml(data){
+      if(!data || !data.access_expires_at)return '';
+      const days = (data.access_days_left===0||data.access_days_left)?Number(data.access_days_left):null;
+      const exp  = new Date(Number(data.access_expires_at)*1000).toLocaleString('pt-BR');
+      const expired = days===0;
+      const color = expired ? '#f87171' : (days!==null && days<=5 ? '#fbbf24' : '#4ade80');
+      const label = expired
+        ? '⏰ Prazo de 30 dias encerrado — venceu em ' + escapeHtml(exp)
+        : '⏳ Prazo do acesso: ' + (days===null?'—':days + (days===1?' dia restante':' dias restantes')) + ' (vence em ' + escapeHtml(exp) + ')';
+      return '<div style="font-size:0.78rem;color:'+color+';font-weight:700;margin-top:8px">'+label+'</div>';
+    }
     let currentCheckoutProduct = null;
     let pollTimer = null;
 
@@ -3667,6 +3682,7 @@
               <button onclick="selectRowValue(this)">✂️ Selecionar</button>
             </div>
             ${deliveryCodeHtml(o)}
+            ${accessPeriodHtml(o)}
             ${o.delivered_note ? `<div style="font-size:0.78rem;color:var(--text-muted);margin-top:8px">📌 ${escapeHtml(o.delivered_note)}</div>` : ''}
             <button onclick="selectCombinedBox(this)"
               style="width:100%;margin-top:10px;background:var(--purple-mid);color:#fff;border:none;padding:9px;border-radius:8px;cursor:pointer;font-family:'Cinzel',serif;font-size:0.82rem;letter-spacing:1px">
@@ -3761,6 +3777,7 @@
               <button onclick="selectRowValue(this)">✂️ Selecionar</button>
             </div>
             ${link}
+            ${accessPeriodHtml(d)}
             ${d.delivered_note ? `<div style="font-size:0.78rem;color:var(--text-muted);margin-top:8px">📌 ${escapeHtml(d.delivered_note)}</div>` : ''}
             <button onclick="selectCombinedBox(this)"
               style="width:100%;margin-top:10px;background:var(--purple-mid);color:#fff;border:none;padding:9px;border-radius:8px;cursor:pointer;font-family:'Cinzel',serif;font-size:0.82rem;letter-spacing:1px">
@@ -3778,43 +3795,23 @@
       const res   = document.getElementById('sup-results');
       const btn   = document.getElementById('sup-btn');
       if (!email) { info.textContent = '❌ Digite o email da conta que está com problema.'; return; }
-      if (!confirm('Abrir suporte para ' + email + '? O link antigo será cancelado e você receberá um login novo.')) return;
+      if (!confirm('Abrir suporte para ' + email + '? O link antigo será cancelado e você receberá um login novo com o mesmo prazo restante.')) return;
       const original = btn.textContent;
       btn.disabled = true; btn.textContent = 'Enviando...';
-      info.textContent = '⏳ Localizando sua compra...';
+      info.textContent = '⏳ Cancelando o link antigo e liberando um login novo...';
       res.innerHTML = '';
       try {
-        const look = await fetch('/api/loja/meus-pedidos', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, order_access_tokens: lojaOrderTokens })
-        });
-        const lj = await look.json();
-        if (!lj.success) { info.textContent = '❌ ' + (lj.message || 'Não foi possível localizar sua compra.'); return; }
-        const candidates = (lj.orders || []).filter(o =>
-          o.status === 'paid' && String(o.delivered_email || '').toLowerCase() === email);
-        if (!candidates.length) {
-          info.textContent = '❌ Não encontramos uma compra paga com esse email neste navegador. Use o mesmo navegador da compra ou fale com o vendedor.';
-          return;
-        }
-        const order = candidates[0];
-        info.textContent = '⏳ Cancelando o link antigo e liberando um login novo...';
-        // O recibo do pedido também vai no corpo, igual ao histórico, para o
-        // servidor confirmar que quem pede o suporte é o dono da compra.
-        const tokens = {};
-        tokens[order.order_id] = lojaOrderTokens[order.order_id] || '';
+        // O servidor localiza a compra pelo email da conta entregue e confirma,
+        // pelo recibo guardado neste navegador, que quem pede é o dono do pedido.
         const r = await fetch('/api/loja/suporte', {
           method: 'POST',
-          headers: Object.assign({ 'Content-Type': 'application/json' }, orderHeaders(order.order_id)),
-          body: JSON.stringify({
-            current_email: email,
-            order_id: order.order_id,
-            order_access_tokens: tokens
-          })
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ current_email: email, order_access_tokens: lojaOrderTokens })
         });
-        const j = await r.json();
+        const j = await r.json().catch(() => ({}));
         if (!j.success) {
-          info.textContent = '❌ ' + (j.message || 'Não foi possível abrir o suporte.');
+          const msg = j.message || 'Não foi possível abrir o suporte.';
+          info.textContent = (j.code === 'fora_do_prazo' ? '⏰ ' : '❌ ') + msg;
           return;
         }
         info.textContent = '✓ Suporte registrado' + (j.support_at_label ? ' em ' + j.support_at_label : '') + '. Use o novo acesso abaixo.';
