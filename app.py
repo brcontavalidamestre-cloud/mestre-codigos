@@ -9135,6 +9135,17 @@ def api_keepalive():
     return jsonify({"success": True, "imap_ready": False})
 
 register_store_guest(app, load_orders)
+
+# Suporte do cliente: cancela o link antigo, entrega um login novo e avisa o
+# bot do Telegram (email antigo com problema, email novo e data do suporte).
+from store_support import register_store_support
+store_support = register_store_support(
+    app, _data_dir, load_orders, save_orders,
+    load_stock, save_stock,
+    load_products=load_products,
+    next_stock_item=get_next_stock_item,
+)
+
 from telegram_sales import register_telegram_sales
 telegram_sales = register_telegram_sales(app, _data_dir, load_orders)
 

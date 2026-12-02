@@ -405,6 +405,15 @@
       <div style="font-size:1.6rem;color:#d8b4fe;">→</div>
     </div>
 
+    <div id="loja-support-launch" onclick="abrirLojaSupport()" style="display:flex;cursor:pointer;align-items:center;gap:14px;margin-top:20px;padding:20px 24px;border-radius:16px;background:linear-gradient(135deg,#2a1608,#4a2410);border:2px solid #f59e0b;box-shadow:0 6px 24px rgba(245,158,11,0.2);transition:transform .15s;" onmouseover="this.style.transform='translateY(-2px)'" onmouseout="this.style.transform='none'">
+      <div style="font-size:2.4rem;">🛠️</div>
+      <div style="flex:1;">
+        <div style="font-weight:800;font-size:1.15rem;color:#fcd34d;">Estoque de Suporte</div>
+        <div style="font-size:.9rem;color:#fde68a;opacity:.9;">Logins reservados para o botão Suporte do cliente — quando ele reporta conta com problema, um destes é entregue — clique para abrir</div>
+      </div>
+      <div style="font-size:1.6rem;color:#fcd34d;">→</div>
+    </div>
+
     <div id="loja-prod-modal" style="display:none;position:fixed;inset:0;z-index:9998;background:rgba(8,3,18,0.94);backdrop-filter:blur(6px);overflow-y:auto;padding:24px 14px;flex-direction:column;align-items:center;">
       <div style="width:100%;max-width:1100px;">
         <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;position:sticky;top:0;background:rgba(8,3,18,0.96);padding:8px 0;z-index:2;">
@@ -468,6 +477,72 @@
                 </tr>
               </thead>
               <tbody id="stk-tbody"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <div id="loja-support-modal" style="display:none;position:fixed;inset:0;z-index:9998;background:rgba(20,10,2,0.94);backdrop-filter:blur(6px);overflow-y:auto;padding:24px 14px;flex-direction:column;align-items:center;">
+      <div style="width:100%;max-width:1100px;">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:18px;position:sticky;top:0;background:rgba(20,10,2,0.96);padding:8px 0;z-index:2;">
+          <div style="font-weight:800;font-size:1.4rem;color:#fcd34d;">🛠️ Estoque de Suporte</div>
+          <button onclick="fecharLojaSupport()" style="background:#ff5252;color:#fff;border:none;border-radius:10px;padding:10px 18px;font-weight:700;cursor:pointer;font-size:1rem;">✕ Fechar</button>
+        </div>
+        <div class="panel" style="margin-top:0;border:2px solid #f59e0b;">
+          <div class="phdr">
+            <div class="ptit">🛠️ Estoque de Suporte</div>
+            <div class="srow">
+              <select class="sin" id="sup-stk-prod-sel" onchange="loadSupportStock()" style="padding:9px 14px;"></select>
+              <button class="btn-ref" onclick="loadSupportStock()">🔄</button>
+            </div>
+          </div>
+          <div class="sinfo" style="margin-bottom:10px;">Estes logins ficam reservados. Quando o cliente clica em <b>Suporte</b> na loja, o link antigo é cancelado e o próximo login desta lista é entregue a ele. Se esta lista estiver vazia, a loja usa o Estoque de Acessos normal.</div>
+          <form id="sup-stk-form" onsubmit="addSupportStock(event)">
+            <div class="fgrid">
+              <div class="fgrp">
+                <label class="flbl">✉ Email da conta</label>
+                <input class="fi" id="sup-stk-email" placeholder="ex: suporte@netflix.com" required/>
+              </div>
+              <div class="fgrp">
+                <label class="flbl">🔑 Senha</label>
+                <input class="fi" id="sup-stk-pass" placeholder="senha de acesso" required/>
+              </div>
+              <div class="fgrp" style="grid-column:1/-1;">
+                <label class="flbl">📝 Observação (opcional)</label>
+                <input class="fi" id="sup-stk-note" placeholder="perfil 1 / pin 0000 / etc."/>
+              </div>
+            </div>
+            <button type="submit" class="btn-p">➕ Adicionar Login de Suporte</button>
+          </form>
+          <div style="margin-top:16px;font-weight:800;color:#fcd34d;font-size:0.95rem;">📋 Pedidos que passaram por suporte</div>
+          <div class="sinfo" style="margin-bottom:8px;">Conta antiga com problema, conta nova enviada e data do atendimento.</div>
+          <div class="twrap" style="max-height:260px;overflow:auto;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Data</th>
+                  <th>Pedido</th>
+                  <th>Conta antiga</th>
+                  <th>Conta nova</th>
+                  <th>Origem</th>
+                </tr>
+              </thead>
+              <tbody id="sup-hist-tbody"></tbody>
+            </table>
+          </div>
+          <div class="twrap" style="margin-top:14px;">
+            <table>
+              <thead>
+                <tr>
+                  <th>Email</th>
+                  <th>Senha</th>
+                  <th>Observação</th>
+                  <th>Status</th>
+                  <th>Ações</th>
+                </tr>
+              </thead>
+              <tbody id="sup-stk-tbody"></tbody>
             </table>
           </div>
         </div>
@@ -1540,6 +1615,129 @@
     function fecharLojaStock() {
       const m = document.getElementById('loja-stock-modal');
       if (m) { m.style.display = 'none'; document.body.style.overflow = ''; }
+    }
+
+    /* ============ LOJA: ESTOQUE DE SUPORTE ============ */
+    async function abrirLojaSupport() {
+      const m = document.getElementById('loja-support-modal');
+      if (m) { m.style.display = 'flex'; document.body.style.overflow = 'hidden'; }
+      await loadSupportProducts();
+      loadSupportStock();
+      loadSupportHistory();
+    }
+    function fecharLojaSupport() {
+      const m = document.getElementById('loja-support-modal');
+      if (m) { m.style.display = 'none'; document.body.style.overflow = ''; }
+    }
+
+    async function loadSupportProducts() {
+      try {
+        const { j } = await fetchJsonNoCache('/api/admin/loja/suporte-produtos');
+        if (!j.success) return;
+        const sel = document.getElementById('sup-stk-prod-sel');
+        const cur = sel.value;
+        sel.innerHTML = j.products.map(p =>
+          `<option value="${escapeHtml(p.id)}">${escapeHtml(p.emoji || '')} ${escapeHtml(p.name || p.id)} — ${p.available||0} disponível(is)</option>`
+        ).join('');
+        if (cur) sel.value = cur;
+      } catch (e) {}
+    }
+
+    async function loadSupportStock() {
+      const pid = document.getElementById('sup-stk-prod-sel').value;
+      const tb = document.getElementById('sup-stk-tbody');
+      if (!pid) {
+        tb.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--tm);padding:14px">Selecione um produto.</td></tr>';
+        return;
+      }
+      try {
+        const { j } = await fetchJsonNoCache('/api/admin/loja/estoque-suporte/' + encodeURIComponent(pid));
+        if (!j.success) return;
+        if (!j.items.length) {
+          tb.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--tm);padding:14px">Nenhum login de suporte cadastrado. A loja usará o Estoque de Acessos enquanto isso.</td></tr>';
+          return;
+        }
+        tb.innerHTML = j.items.map(it => {
+          const status = it.used
+            ? `<span style="color:#f87171">✗ Entregue</span>${it.delivered_to ? `<br><span style="font-size:0.7rem;color:var(--tm)">→ ${escapeHtml(it.delivered_to)}</span>` : ''}`
+            : '<span style="color:#4ade80">✓ Disponível</span>';
+          return `<tr>
+            <td>${escapeHtml(it.email || '')}</td>
+            <td><code style="color:var(--gold-light)">${escapeHtml(it.password || '')}</code></td>
+            <td>${escapeHtml(it.note || '—')}</td>
+            <td>${status}</td>
+            <td>
+              ${it.used ? `<button class="bsm" onclick="resetSupportStock('${escapeHtml(pid)}','${escapeHtml(it.id)}')" style="background:#0f766e;color:#fff;border:none;padding:5px 10px;border-radius:6px;cursor:pointer;font-size:0.75rem">♻️ Reset</button>` : ''}
+              <button class="bsm" onclick="deleteSupportStock('${escapeHtml(pid)}','${escapeHtml(it.id)}')" style="background:#b91c1c;color:#fff;border:none;padding:5px 10px;border-radius:6px;cursor:pointer;font-size:0.75rem;margin-left:4px">🗑️</button>
+            </td>
+          </tr>`;
+        }).join('');
+      } catch (e) {}
+    }
+
+    async function addSupportStock(ev) {
+      ev.preventDefault();
+      const pid = document.getElementById('sup-stk-prod-sel').value;
+      const email = document.getElementById('sup-stk-email').value.trim();
+      const password = document.getElementById('sup-stk-pass').value.trim();
+      const note = document.getElementById('sup-stk-note').value.trim();
+      if (!pid) { toast('Selecione um produto.', '#b91c1c'); return; }
+      try {
+        const r = await fetch('/api/admin/loja/estoque-suporte/' + encodeURIComponent(pid), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password, note })
+        });
+        const j = await r.json();
+        if (j.success) {
+          document.getElementById('sup-stk-email').value = '';
+          document.getElementById('sup-stk-pass').value = '';
+          document.getElementById('sup-stk-note').value = '';
+          toast('✓ Login de suporte adicionado', '#15803d');
+          await loadSupportProducts();
+          await loadSupportStock();
+        } else { toast(j.message || 'Erro', '#b91c1c'); }
+      } catch (e) { toast('Erro de conexão', '#b91c1c'); }
+    }
+
+    async function deleteSupportStock(pid, iid) {
+      if (!confirm('Remover este login do estoque de suporte?')) return;
+      try {
+        const r = await fetch('/api/admin/loja/estoque-suporte/' + encodeURIComponent(pid) + '/' + encodeURIComponent(iid), { method: 'DELETE' });
+        const j = await r.json();
+        if (j.success) { toast('✓ Removido', '#15803d'); await loadSupportProducts(); await loadSupportStock(); }
+        else toast(j.message || 'Erro', '#b91c1c');
+      } catch (e) { toast('Erro de conexão', '#b91c1c'); }
+    }
+
+    async function resetSupportStock(pid, iid) {
+      if (!confirm('Marcar este login de suporte como disponível novamente?')) return;
+      try {
+        const r = await fetch('/api/admin/loja/estoque-suporte/' + encodeURIComponent(pid) + '/' + encodeURIComponent(iid) + '/reset', { method: 'POST' });
+        const j = await r.json();
+        if (j.success) { toast('✓ Reativado', '#15803d'); await loadSupportProducts(); await loadSupportStock(); }
+        else toast(j.message || 'Erro', '#b91c1c');
+      } catch (e) { toast('Erro de conexão', '#b91c1c'); }
+    }
+
+    async function loadSupportHistory() {
+      const tb = document.getElementById('sup-hist-tbody');
+      if (!tb) return;
+      try {
+        const { j } = await fetchJsonNoCache('/api/admin/loja/suporte-historico');
+        if (!j.success) return;
+        if (!j.items.length) {
+          tb.innerHTML = '<tr><td colspan="5" style="text-align:center;color:var(--tm);padding:14px">Nenhum suporte registrado ainda.</td></tr>';
+          return;
+        }
+        tb.innerHTML = j.items.map(s => `<tr>
+          <td style="white-space:nowrap;font-size:0.78rem">${escapeHtml(s.at_label || '—')}</td>
+          <td><code>${escapeHtml(s.order_id || '—')}</code></td>
+          <td>${escapeHtml(s.previous_email || '—')}</td>
+          <td>${escapeHtml(s.new_email || '—')}</td>
+          <td>${s.source === 'suporte' ? '🛠️ Suporte' : '🛒 Venda'}</td>
+        </tr>`).join('');
+      } catch (e) {}
     }
 
     async function abrirLojaPedidos() {

@@ -1371,6 +1371,7 @@
       <div class="store-nav" style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;margin:12px 0 18px;">
         <button id="btn-loja-produtos" class="loja-subtab active" onclick="showLojaTab('produtos')">🛍️ Produtos</button>
         <button id="btn-loja-historico" class="loja-subtab" onclick="showLojaTab('historico')">📜 Minhas Compras</button>
+        <button id="btn-loja-suporte" class="loja-subtab" onclick="showLojaTab('suporte')">🛠️ Suporte</button>
       </div>
 
       <div id="loja-tab-produtos">
@@ -1393,6 +1394,21 @@
           <div id="hist-info" style="margin-top:8px;font-size:0.78rem;color:var(--text-muted)"></div>
         </section>
         <div id="hist-results" style="margin-top:12px"></div>
+      </div>
+
+      <div id="loja-tab-suporte" style="display:none">
+        <section class="platforms-section" style="padding:22px 24px;">
+          <div class="section-title" style="margin-bottom:8px">✦ Suporte ✦</div>
+          <p class="section-subtitle" style="margin-bottom:14px">A conta que você recebeu está com problema? Envie o email dela abaixo. Cancelamos o link antigo e enviamos um login novo com um novo link de consulta. Atendimento no mesmo navegador da compra.</p>
+          <div class="form-group">
+            <label class="form-label" for="sup-email">✉ Email da conta com problema</label>
+            <input type="email" id="sup-email" class="form-input" placeholder="conta-recebida@exemplo.com"
+              onkeydown="if(event.key==='Enter') pedirSuporte()"/>
+          </div>
+          <button class="btn-primary" id="sup-btn" onclick="pedirSuporte()">🛠️ Enviar para suporte</button>
+          <div id="sup-info" style="margin-top:10px;font-size:0.82rem"></div>
+        </section>
+        <div id="sup-results" style="margin-top:12px"></div>
       </div>
     </div>
 
@@ -3575,6 +3591,7 @@
       document.getElementById('btn-loja-' + name).classList.add('active');
       document.getElementById('loja-tab-produtos').style.display  = (name === 'produtos')  ? 'block' : 'none';
       document.getElementById('loja-tab-historico').style.display = (name === 'historico') ? 'block' : 'none';
+      document.getElementById('loja-tab-suporte').style.display   = (name === 'suporte')   ? 'block' : 'none';
       if (name === 'historico') {
         // tenta pre-preencher com o email do ultimo checkout (se houver no localStorage)
         try {
@@ -3707,6 +3724,108 @@
           showToast('⏳ Pagamento ainda não detectado. Aguarde alguns segundos.');
         }
       } catch(e) { showToast('Erro de conexão'); }
+    }
+
+    // ─────────────────────────────────────────
+    // SUPORTE (conta com problema)
+    // ─────────────────────────────────────────
+    function renderSupportResult(d) {
+      const link = deliveryCodeHtml({ delivered_code_link: d.delivered_code_link });
+      return `
+        <div class="hist-card paid">
+          <div class="hist-header">
+            <div style="flex:1">
+              <div class="hist-title">🛠️ Suporte concluído — ${escapeHtml(d.product_name || '')}</div>
+              <div class="hist-meta">Pedido: <code style="color:var(--gold-light)">${escapeHtml(d.order_id || '')}</code></div>
+              <div class="hist-meta">Data do suporte: ${escapeHtml(d.support_at_label || '')}</div>
+            </div>
+            <span class="hist-status paid">✓ Novo acesso</span>
+          </div>
+          <div class="hist-credentials">
+            <div style="font-size:0.78rem;color:#fca5a5;font-weight:700;margin-bottom:10px">
+              🚫 Link anterior cancelado — conta com problema: ${escapeHtml(d.previous_email || '')}
+            </div>
+            <div style="font-size:0.78rem;color:#4ade80;font-weight:700;margin-bottom:6px">✓ Seu novo acesso:</div>
+            <div class="hist-cred-row">
+              <div style="flex:1">
+                <div class="lbl">EMAIL</div>
+                <textarea class="selectable-value" readonly onclick="this.focus();this.select();" onfocus="this.select()">${escapeHtml(d.delivered_email || '')}</textarea>
+              </div>
+              <button onclick="selectRowValue(this)">✂️ Selecionar</button>
+            </div>
+            <div class="hist-cred-row">
+              <div style="flex:1">
+                <div class="lbl">SENHA</div>
+                <textarea class="selectable-value" readonly onclick="this.focus();this.select();" onfocus="this.select()">${escapeHtml(d.delivered_password || '')}</textarea>
+              </div>
+              <button onclick="selectRowValue(this)">✂️ Selecionar</button>
+            </div>
+            ${link}
+            ${d.delivered_note ? `<div style="font-size:0.78rem;color:var(--text-muted);margin-top:8px">📌 ${escapeHtml(d.delivered_note)}</div>` : ''}
+            <button onclick="selectCombinedBox(this)"
+              style="width:100%;margin-top:10px;background:var(--purple-mid);color:#fff;border:none;padding:9px;border-radius:8px;cursor:pointer;font-family:'Cinzel',serif;font-size:0.82rem;letter-spacing:1px">
+              ✂️ Selecionar Email + Senha + Link
+            </button>
+            <textarea class="manual-copy-box" readonly onclick="this.focus();this.select();" onfocus="this.select()">${escapeHtml(deliveryCombinedText(d))}</textarea>
+            <div class="manual-copy-tip">Guarde estas informações. O link antigo não funciona mais.</div>
+          </div>
+        </div>`;
+    }
+
+    async function pedirSuporte() {
+      const email = document.getElementById('sup-email').value.trim().toLowerCase();
+      const info  = document.getElementById('sup-info');
+      const res   = document.getElementById('sup-results');
+      const btn   = document.getElementById('sup-btn');
+      if (!email) { info.textContent = '❌ Digite o email da conta que está com problema.'; return; }
+      if (!confirm('Abrir suporte para ' + email + '? O link antigo será cancelado e você receberá um login novo.')) return;
+      const original = btn.textContent;
+      btn.disabled = true; btn.textContent = 'Enviando...';
+      info.textContent = '⏳ Localizando sua compra...';
+      res.innerHTML = '';
+      try {
+        const look = await fetch('/api/loja/meus-pedidos', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, order_access_tokens: lojaOrderTokens })
+        });
+        const lj = await look.json();
+        if (!lj.success) { info.textContent = '❌ ' + (lj.message || 'Não foi possível localizar sua compra.'); return; }
+        const candidates = (lj.orders || []).filter(o =>
+          o.status === 'paid' && String(o.delivered_email || '').toLowerCase() === email);
+        if (!candidates.length) {
+          info.textContent = '❌ Não encontramos uma compra paga com esse email neste navegador. Use o mesmo navegador da compra ou fale com o vendedor.';
+          return;
+        }
+        const order = candidates[0];
+        info.textContent = '⏳ Cancelando o link antigo e liberando um login novo...';
+        // O recibo do pedido também vai no corpo, igual ao histórico, para o
+        // servidor confirmar que quem pede o suporte é o dono da compra.
+        const tokens = {};
+        tokens[order.order_id] = lojaOrderTokens[order.order_id] || '';
+        const r = await fetch('/api/loja/suporte', {
+          method: 'POST',
+          headers: Object.assign({ 'Content-Type': 'application/json' }, orderHeaders(order.order_id)),
+          body: JSON.stringify({
+            current_email: email,
+            order_id: order.order_id,
+            order_access_tokens: tokens
+          })
+        });
+        const j = await r.json();
+        if (!j.success) {
+          info.textContent = '❌ ' + (j.message || 'Não foi possível abrir o suporte.');
+          return;
+        }
+        info.textContent = '✓ Suporte registrado' + (j.support_at_label ? ' em ' + j.support_at_label : '') + '. Use o novo acesso abaixo.';
+        res.innerHTML = renderSupportResult(j);
+        document.getElementById('sup-email').value = '';
+        showToast('✓ Novo login liberado');
+      } catch (e) {
+        info.textContent = '❌ Erro de conexão.';
+      } finally {
+        btn.disabled = false; btn.textContent = original;
+      }
     }
 
     function showQrModal(qrSrc) {
