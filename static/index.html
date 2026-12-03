@@ -1399,16 +1399,36 @@
       <div id="loja-tab-suporte" style="display:none">
         <section class="platforms-section" style="padding:22px 24px;">
           <div class="section-title" style="margin-bottom:8px">✦ Suporte ✦</div>
-          <p class="section-subtitle" style="margin-bottom:14px">A conta que você recebeu está com problema? Envie o email dela abaixo. Cancelamos o link antigo e enviamos um login novo com um novo link de consulta. Atendimento no mesmo navegador da compra.</p>
+          <p class="section-subtitle" style="margin-bottom:14px">Informe o email usado na compra para ver as contas que ainda têm direito à troca. Atendimento no mesmo navegador da compra.</p>
+
+          <div style="background:rgba(248,113,113,0.12);border:1px solid rgba(248,113,113,0.45);padding:12px 14px;border-radius:10px;font-size:0.82rem;color:#fecaca;margin-bottom:14px;line-height:1.55">
+            <strong style="color:#f87171">⚠️ Antes de pedir a troca</strong><br>
+            Teste o login primeiro. Só solicite a troca se ele realmente não funcionar.<br>
+            <strong>Solicitações indevidas, em duplicidade ou com indício de fraude podem cancelar o seu acesso, sem reembolso.</strong>
+          </div>
+
           <div style="background:rgba(245,158,11,0.10);border-left:3px solid var(--gold);padding:10px 12px;border-radius:8px;font-size:0.8rem;color:var(--gold-light);margin-bottom:14px">
             ⏳ Troca de login disponível nos <strong>30 dias</strong> após a compra. Você pode trocar quantas vezes precisar no período, mas o prazo final <strong>não é renovado</strong> — o login novo herda os dias restantes do anterior.
           </div>
-          <div class="form-group">
-            <label class="form-label" for="sup-email">✉ Email da conta com problema</label>
-            <input type="email" id="sup-email" class="form-input" placeholder="conta-recebida@exemplo.com"
-              onkeydown="if(event.key==='Enter') pedirSuporte()"/>
+
+          <!-- Etapa 1: email da compra -->
+          <div id="sup-step1">
+            <div class="form-group">
+              <label class="form-label" for="sup-buyer-email">✉ Email usado na compra</label>
+              <input type="email" id="sup-buyer-email" class="form-input" placeholder="seu@email.com"
+                onkeydown="if(event.key==='Enter') buscarContasSuporte()"/>
+            </div>
+            <button class="btn-primary" id="sup-lookup-btn" onclick="buscarContasSuporte()">🔍 Ver minhas contas</button>
           </div>
-          <button class="btn-primary" id="sup-btn" onclick="pedirSuporte()">🛠️ Enviar para suporte</button>
+
+          <!-- Etapa 2: contas no prazo -->
+          <div id="sup-step2" style="display:none">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
+              <div style="font-weight:800;color:var(--gold-light);font-size:0.9rem">Contas com direito à troca</div>
+              <button onclick="voltarEtapaSuporte()" style="background:transparent;border:1px solid var(--border);color:var(--text-muted);padding:6px 12px;border-radius:8px;cursor:pointer;font-size:0.75rem">↩ Trocar email</button>
+            </div>
+            <div id="sup-accounts"></div>
+          </div>
           <div id="sup-info" style="margin-top:10px;font-size:0.82rem"></div>
         </section>
         <div id="sup-results" style="margin-top:12px"></div>
@@ -3789,39 +3809,125 @@
         </div>`;
     }
 
-    async function pedirSuporte() {
-      const email = document.getElementById('sup-email').value.trim().toLowerCase();
+    // ETAPA 1 — cliente informa o email usado na compra
+    let supBuyerEmail = '';
+    let supAccounts = [];
+
+    async function buscarContasSuporte() {
+      const email = document.getElementById('sup-buyer-email').value.trim().toLowerCase();
       const info  = document.getElementById('sup-info');
       const res   = document.getElementById('sup-results');
-      const btn   = document.getElementById('sup-btn');
-      if (!email) { info.textContent = '❌ Digite o email da conta que está com problema.'; return; }
-      if (!confirm('Abrir suporte para ' + email + '? O link antigo será cancelado e você receberá um login novo com o mesmo prazo restante.')) return;
+      const btn   = document.getElementById('sup-lookup-btn');
+      if (!email) { info.textContent = '❌ Digite o email usado na compra.'; return; }
       const original = btn.textContent;
-      btn.disabled = true; btn.textContent = 'Enviando...';
-      info.textContent = '⏳ Cancelando o link antigo e liberando um login novo...';
+      btn.disabled = true; btn.textContent = 'Buscando...';
+      info.textContent = '⏳ Procurando suas compras...';
       res.innerHTML = '';
       try {
-        // O servidor localiza a compra pelo email da conta entregue e confirma,
-        // pelo recibo guardado neste navegador, que quem pede é o dono do pedido.
-        const r = await fetch('/api/loja/suporte', {
+        const r = await fetch('/api/loja/suporte/contas', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ current_email: email, order_access_tokens: lojaOrderTokens })
+          body: JSON.stringify({ email: email, order_access_tokens: lojaOrderTokens })
         });
         const j = await r.json().catch(() => ({}));
         if (!j.success) {
-          const msg = j.message || 'Não foi possível abrir o suporte.';
-          info.textContent = (j.code === 'fora_do_prazo' ? '⏰ ' : '❌ ') + msg;
+          info.textContent = '❌ ' + (j.message || 'Não foi possível buscar suas compras.');
           return;
         }
-        info.textContent = '✓ Suporte registrado' + (j.support_at_label ? ' em ' + j.support_at_label : '') + '. Use o novo acesso abaixo.';
-        res.innerHTML = renderSupportResult(j);
-        document.getElementById('sup-email').value = '';
-        showToast('✓ Novo login liberado');
+        supBuyerEmail = email;
+        supAccounts = j.accounts || [];
+        if (!supAccounts.length) {
+          info.textContent = '❌ ' + (j.message || 'Nenhuma conta com direito à troca.');
+          return;
+        }
+        info.textContent = '';
+        renderContasSuporte(supAccounts);
       } catch (e) {
         info.textContent = '❌ Erro de conexão.';
       } finally {
         btn.disabled = false; btn.textContent = original;
+      }
+    }
+
+    function renderContasSuporte(accounts) {
+      document.getElementById('sup-step1').style.display = 'none';
+      document.getElementById('sup-step2').style.display = 'block';
+      const box = document.getElementById('sup-accounts');
+      box.innerHTML = accounts.map(function (a, i) {
+        const dias = (a.access_days_left === 0 || a.access_days_left) ? Number(a.access_days_left) : null;
+        const corDias = dias === 0 ? '#f87171' : (dias !== null && dias <= 5 ? '#fbbf24' : '#4ade80');
+        return `
+          <div style="background:var(--bg-card);border:1px solid var(--border);border-radius:10px;padding:14px;margin-bottom:10px">
+            <div style="display:flex;justify-content:space-between;gap:10px;flex-wrap:wrap;align-items:flex-start">
+              <div style="flex:1;min-width:200px">
+                <div style="font-weight:800;color:var(--text-white);font-size:0.9rem">${escapeHtml(a.product_name || '')}</div>
+                <div style="font-size:0.8rem;color:var(--gold-light);margin-top:6px;word-break:break-all">📧 ${escapeHtml(a.delivered_email || '')}</div>
+                <div style="font-size:0.78rem;color:${corDias};font-weight:700;margin-top:6px">
+                  ⏳ ${dias === null ? '—' : dias + (dias === 1 ? ' dia restante' : ' dias restantes')}
+                  ${a.access_expires_label ? ' · vence em ' + escapeHtml(a.access_expires_label) : ''}
+                </div>
+                <div style="font-size:0.72rem;color:var(--text-muted);margin-top:4px">
+                  Pedido: ${escapeHtml(a.order_id || '')}${a.exchanges ? ' · ' + a.exchanges + (a.exchanges === 1 ? ' troca feita' : ' trocas feitas') : ''}
+                </div>
+              </div>
+              <button onclick="pedirSuporte(${i})"
+                style="background:linear-gradient(135deg,#7f1d1d,#dc2626);color:#fff;border:none;padding:10px 16px;border-radius:8px;cursor:pointer;font-family:'Cinzel',serif;font-size:0.78rem;letter-spacing:1px;white-space:nowrap">
+                🛠️ Solicitar troca
+              </button>
+            </div>
+          </div>`;
+      }).join('');
+    }
+
+    function voltarEtapaSuporte() {
+      document.getElementById('sup-step2').style.display = 'none';
+      document.getElementById('sup-step1').style.display = 'block';
+      document.getElementById('sup-results').innerHTML = '';
+      document.getElementById('sup-info').textContent = '';
+    }
+
+    // ETAPA 2 — cliente escolhe a conta, confirma que testou e solicita a troca
+    async function pedirSuporte(index) {
+      const acc = supAccounts[index];
+      if (!acc) return;
+      const info = document.getElementById('sup-info');
+      const res  = document.getElementById('sup-results');
+
+      if (!confirm('Você testou o login ' + acc.delivered_email + ' e ele realmente não funciona?\n\n' +
+        'Solicitações indevidas ou com indício de fraude podem cancelar o seu acesso, sem reembolso.')) return;
+
+      info.textContent = '⏳ Cancelando o link antigo e liberando um login novo...';
+      res.innerHTML = '';
+      try {
+        const r = await fetch('/api/loja/suporte', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            current_email: acc.delivered_email,
+            order_id: acc.order_id,
+            confirmed_checked: true,
+            order_access_tokens: lojaOrderTokens
+          })
+        });
+        const j = await r.json().catch(() => ({}));
+        if (!j.success) {
+          const msg = j.message || 'Não foi possível solicitar a troca.';
+          info.textContent = (j.code === 'fora_do_prazo' ? '⏰ ' : '❌ ') + msg;
+          return;
+        }
+        info.textContent = '✓ Troca concluída' + (j.support_at_label ? ' em ' + j.support_at_label : '') + '. Use o novo acesso abaixo.';
+        res.innerHTML = renderSupportResult(j);
+        showToast('✓ Novo login liberado');
+        // Atualiza a lista: a conta anterior deixou de existir.
+        supAccounts[index] = Object.assign({}, acc, {
+          delivered_email: j.delivered_email,
+          exchanges: (acc.exchanges || 0) + 1,
+          access_days_left: j.access_days_left,
+          access_expires_label: j.access_expires_label
+        });
+        renderContasSuporte(supAccounts);
+      } catch (e) {
+        info.textContent = '❌ Erro de conexão.';
       }
     }
 

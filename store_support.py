@@ -225,6 +225,77 @@ def register_store_support(app, data_dir, load_orders, save_orders,
         return any(isinstance(e, dict) and _clean(e.get('previous_email')).lower() == target
                    for e in history)
 
+    def in_window_accounts(orders, buyer_email):
+        """Contas entregues ao comprador que ainda estão no prazo de troca.
+
+        Só entra na lista o pedido cujo recibo o navegador comprovou
+        (``guest_order_allowed``), então ninguém vê a conta de outra pessoa.
+        """
+        target = _clean(buyer_email).lower()
+        rows = []
+        for order in orders:
+            if not isinstance(order, dict):
+                continue
+            if order.get('status') != 'paid':
+                continue
+            if order.get('delivery_mode') != 'direct-link':
+                continue
+            if _clean(order.get('customer_email')).lower() != target:
+                continue
+            if not order.get('delivered_email') or not order.get('delivered_password'):
+                continue
+            if not guest_order_allowed(order):
+                continue
+            if not access_active(order):
+                continue
+            expires = access_expires_at(order)
+            history = order.get('support_requests')
+            rows.append({
+                'order_id': order.get('id'),
+                'product_name': order.get('product_name'),
+                'delivered_email': _clean(order.get('delivered_email')).lower(),
+                'access_days_left': access_days_left(order),
+                'access_expires_at': expires,
+                'access_expires_label': _brt(expires) if expires else '',
+                'pending': bool(order.get('support_pending')),
+                'exchanges': len(history) if isinstance(history, list) else 0,
+            })
+        # Menos dias restantes primeiro: é quem precisa de atenção antes.
+        rows.sort(key=lambda row: row.get('access_days_left') or 0)
+        return rows
+
+    @bp.post('/api/loja/suporte/contas')
+    def list_support_accounts():
+        """Etapa 1: o cliente informa o email da compra e recebe as contas no prazo."""
+        host_guard()
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify(success=False, message='Dados inválidos.'), 400
+        buyer_email = _clean(data.get('email') or data.get('buyer_email')).lower()
+        if not buyer_email or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', buyer_email):
+            return jsonify(success=False, message='Informe o email usado na compra.'), 400
+
+        orders = load_orders()
+        accounts = in_window_accounts(orders, buyer_email)
+        if not accounts:
+            # Distingue "não achei a compra" de "o prazo já acabou".
+            expired = 0
+            for order in orders:
+                if not isinstance(order, dict):
+                    continue
+                if _clean(order.get('customer_email')).lower() != buyer_email:
+                    continue
+                if order.get('status') != 'paid' or order.get('delivery_mode') != 'direct-link':
+                    continue
+                if not guest_order_allowed(order):
+                    continue
+                if not access_active(order):
+                    expired += 1
+            return jsonify(success=True, accounts=[], expired=expired, window_days=ACCESS_DAYS,
+                           message=(MESSAGE_OUT_OF_WINDOW if expired else MESSAGE_NO_ORDER))
+        return jsonify(success=True, accounts=accounts, expired=0,
+                       window_days=ACCESS_DAYS, message='')
+
     def mark_old_stock_item(product_id, order_id, when):
         stock = load_stock()
         changed = False
@@ -249,6 +320,13 @@ def register_store_support(app, data_dir, load_orders, save_orders,
         order_id = _clean(data.get('order_id'), 120)
         if not current_email or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', current_email):
             return jsonify(success=False, message='Informe o email da conta que está com problema.'), 400
+
+        # O cliente precisa confirmar que testou o login antes de trocar. Sem
+        # isso a troca não acontece — evita pedido por engano e troca em massa.
+        if data.get('confirmed_checked') is not True:
+            return jsonify(success=False, code='confirmacao_obrigatoria',
+                           message=('Confirme que você testou o login e que ele realmente '
+                                    'não funciona antes de solicitar a troca.')), 400
 
         orders = load_orders()
         matches = candidates_for(orders, current_email, order_id)
@@ -308,6 +386,8 @@ def register_store_support(app, data_dir, load_orders, save_orders,
             'new_password': order['delivered_password'],
             'stock_item_id': new_item.get('id'),
             'source': source,
+            # Registro de que o cliente declarou ter testado o login antes da troca.
+            'confirmed_checked': True,
         })
         order['support_requests'] = history[-10:]
 
