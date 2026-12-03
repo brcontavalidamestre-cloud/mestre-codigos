@@ -1447,8 +1447,16 @@
       <div id="checkout-form-area">
         <label>Seu Nome</label>
         <input type="text" id="co-name" placeholder="Nome completo" />
-        <label>Seu Email</label>
-        <input type="email" id="co-email" placeholder="seu@email.com" />
+        <div style="background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.45);border-radius:8px;padding:10px 12px;margin:12px 0 8px;font-size:0.78rem;color:#fde68a;line-height:1.5">
+          <strong style="color:#fbbf24;display:block;margin-bottom:4px">✉️ Guarde este email — é a sua chave</strong>
+          Digite um email que você usa de verdade. É por ele que você consulta a compra, recebe o acesso e abre o <strong>suporte automático</strong> de troca dentro dos 30 dias.<br>
+          <span style="color:#fca5a5">Sem esse email não conseguimos localizar a sua compra.</span>
+        </div>
+        <label>Seu Email <span style="color:#f87171">*</span></label>
+        <input type="email" id="co-email" placeholder="seu@email.com" autocomplete="email" />
+        <div style="font-size:0.72rem;color:#fbbf24;margin-top:5px;line-height:1.45">
+          Confira antes de pagar. Email digitado errado impede a consulta e o suporte.
+        </div>
         <label>Telefone (opcional)</label>
         <input type="tel" id="co-phone" placeholder="(11) 99999-9999" />
         <div id="panel-login-box" style="display:none">
