@@ -12,20 +12,27 @@ single action the store:
 4. announces the old (broken) email, the new email and the support date on the
    Telegram bot.
 
-Every request must carry the guest receipt token of the order, exactly like
-``/api/loja/meus-pedidos``, so a stranger cannot trigger support for someone
-else's purchase.
+Ownership is proven on the server, not in the browser. The customer enters the
+email used at checkout, receives a 6-digit code by email and types it back.
+With the code confirmed the server opens a session (httpOnly cookie backed by
+``suporte_sessoes.json``) and only then lists the accounts of that email and
+accepts a swap. Nothing is stored in localStorage, so the flow works on any
+device and also in a private/incognito window.
 """
+import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
+import smtplib
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 
 from flask import Blueprint, abort, jsonify, request, session
 
-from store_guest import (guest_order_allowed, public_delivery_fields,
+from store_guest import (public_delivery_fields,
                          access_expires_at, access_days_left, access_active,
                          ACCESS_DAYS, DAY_SECONDS)
 
@@ -33,11 +40,35 @@ STORE_HOST = 'lojamestre.onrender.com'
 SUPPORT_FILE_NAME = 'stock_suporte.json'
 MESSAGE_NO_STOCK = ('Não há login de suporte disponível no momento. '
                     'Fale com o vendedor para liberar um acesso novo.')
-MESSAGE_NO_ORDER = ('Não encontramos uma compra sua com este email neste navegador. '
-                    'Use o mesmo navegador da compra ou fale com o vendedor.')
+MESSAGE_NO_ORDER = ('Não encontramos nenhuma compra com este email. '
+                    'Confira se é o mesmo email usado no pagamento.')
 
 WINDOW_SECONDS = 900
 WINDOW_LIMIT = 10
+
+# ── Verificação por email (o acesso fica no servidor, não no navegador) ──────
+# O cliente prova que é dono do email da compra com um código de 6 dígitos.
+# Comprovado isso, o servidor emite uma sessão e libera as contas dele em
+# qualquer navegador — inclusive anônimo.
+SESSION_FILE_NAME = 'suporte_sessoes.json'
+CODE_FILE_NAME = 'suporte_codigos.json'
+SESSION_COOKIE_NAME = 'loja_suporte_sessao'
+CODE_TTL_SECONDS = 900          # código vale 15 minutos
+SESSION_TTL_SECONDS = 43200     # sessão vale 12 horas
+CODE_MAX_ATTEMPTS = 5           # tentativas por código
+CODE_MAX_PER_WINDOW = 3         # códigos por email a cada janela
+CODE_THROTTLE_SECONDS = 900     # janela do limite acima
+
+# Usa o mesmo SMTP que já funciona no projeto (mestre@ggtv.net.br).
+SMTP_HOST = os.environ.get('SUPPORT_SMTP_HOST', 'mail.ggtv.net.br')
+SMTP_PORT = int(os.environ.get('SUPPORT_SMTP_PORT', '465') or 465)
+SMTP_USER = os.environ.get('SUPPORT_SMTP_USER', 'mestre@ggtv.net.br')
+SMTP_PASS = os.environ.get('SUPPORT_SMTP_PASS', 'Mestre13579@')
+SMTP_FROM_NAME = os.environ.get('SUPPORT_SMTP_FROM_NAME', 'Loja Mestre')
+MESSAGE_CODE_SENT = ('Se este email tiver compras na loja, enviamos um código de '
+                     'verificação. Confira a caixa de entrada e o spam.')
+MESSAGE_CODE_INVALID = ('Código inválido ou expirado. Peça um novo código e '
+                        'digite novamente.')
 
 # Direito de suporte: 30 dias contados da data do pagamento, a mesma âncora do
 # prazo de uso (ACCESS_DAYS em store_guest). A âncora NUNCA é reiniciada — cada
@@ -96,6 +127,159 @@ def save_support_stock(data_dir, stock):
         os.chmod(path, 0o600)
     except OSError:
         pass
+
+
+def _json_path(data_dir, name):
+    return os.path.join(data_dir, name)
+
+
+def _read_json(path, default):
+    if not os.path.isfile(path):
+        return default
+    try:
+        with open(path, 'r', encoding='utf-8') as handle:
+            data = json.load(handle)
+    except Exception:
+        return default
+    return data if isinstance(data, type(default)) else default
+
+
+def _write_json(path, data):
+    os.makedirs(os.path.dirname(path) or '.', exist_ok=True)
+    tmp = path + '.tmp'
+    with open(tmp, 'w', encoding='utf-8') as handle:
+        json.dump(data, handle, ensure_ascii=False)
+    os.replace(tmp, path)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _email_key(email):
+    """Chave estável do email, sem gravar o endereço em claro no índice."""
+    return hashlib.sha256(_clean(email).lower().encode('utf-8')).hexdigest()[:32]
+
+
+def _hash_code(email, code):
+    return hashlib.sha256((_email_key(email) + ':' + str(code)).encode('utf-8')).hexdigest()
+
+
+def load_codes(data_dir):
+    return _read_json(_json_path(data_dir, CODE_FILE_NAME), {})
+
+
+def save_codes(data_dir, data):
+    _write_json(_json_path(data_dir, CODE_FILE_NAME), data if isinstance(data, dict) else {})
+
+
+def load_sessions(data_dir):
+    return _read_json(_json_path(data_dir, SESSION_FILE_NAME), {})
+
+
+def save_sessions(data_dir, data):
+    _write_json(_json_path(data_dir, SESSION_FILE_NAME), data if isinstance(data, dict) else {})
+
+
+def _prune_sessions(sessions, now):
+    return {token: rec for token, rec in (sessions or {}).items()
+            if isinstance(rec, dict) and (rec.get('expires_at') or 0) > now}
+
+
+def create_session(data_dir, email):
+    """Cria a sessão verificada no servidor e devolve o token."""
+    now = _now()
+    with _lock:
+        sessions = _prune_sessions(load_sessions(data_dir), now)
+        token = secrets.token_urlsafe(32)
+        sessions[token] = {
+            'email': _clean(email).lower(),
+            'created_at': now,
+            'expires_at': now + SESSION_TTL_SECONDS,
+        }
+        save_sessions(data_dir, sessions)
+    return token
+
+
+def session_email(data_dir):
+    """Email verificado deste navegador (cookie), ou None."""
+    token = (request.cookies.get(SESSION_COOKIE_NAME) or '').strip()
+    if not token:
+        return None
+    sessions = load_sessions(data_dir)
+    rec = sessions.get(token)
+    if not isinstance(rec, dict):
+        return None
+    if (rec.get('expires_at') or 0) <= _now():
+        return None
+    return _clean(rec.get('email')).lower() or None
+
+
+def drop_session(data_dir):
+    token = (request.cookies.get(SESSION_COOKIE_NAME) or '').strip()
+    if not token:
+        return
+    with _lock:
+        sessions = load_sessions(data_dir)
+        if token in sessions:
+            sessions.pop(token, None)
+            save_sessions(data_dir, sessions)
+
+
+def hmac_compare(expected, received):
+    """Comparação em tempo constante para códigos e tokens."""
+    return hmac.compare_digest(str(expected or ''), str(received or ''))
+
+
+def set_session_cookie(response, token):
+    response.set_cookie(
+        SESSION_COOKIE_NAME, token, max_age=SESSION_TTL_SECONDS, path='/',
+        httponly=True, samesite='Lax', secure=True,
+    )
+    return response
+
+
+def _send_code_email(to_addr, code, minutes):
+    """Envia o código de verificação. Devolve True/False."""
+    from email.mime.text import MIMEText
+    from email.utils import formatdate
+
+    if not (SMTP_HOST and SMTP_USER and SMTP_PASS):
+        print('[suporte-email] SMTP não configurado')
+        return False
+    body = '\n'.join([
+        'Olá!',
+        '',
+        'Recebemos um pedido para acessar as suas compras na Loja Mestre.',
+        '',
+        'Seu código de verificação é:',
+        '',
+        '        ' + code,
+        '',
+        'Ele vale por %d minutos e pode ser usado uma única vez.' % minutes,
+        '',
+        'Se você não pediu este código, ignore esta mensagem: nada muda na sua conta.',
+        '',
+        'Loja Mestre',
+    ])
+    msg = MIMEText(body, 'plain', 'utf-8')
+    msg['Subject'] = 'Codigo de verificacao - Loja Mestre: ' + code
+    msg['From'] = '%s <%s>' % (SMTP_FROM_NAME, SMTP_USER)
+    msg['To'] = to_addr
+    msg['Date'] = formatdate(localtime=True)
+    try:
+        if SMTP_PORT == 465:
+            server = smtplib.SMTP_SSL(SMTP_HOST, SMTP_PORT, timeout=20)
+        else:
+            server = smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=20)
+            server.starttls()
+        server.login(SMTP_USER, SMTP_PASS)
+        server.sendmail(SMTP_USER, [to_addr], msg.as_string())
+        server.quit()
+        return True
+    except Exception as exc:
+        print('[suporte-email] falha ao enviar: %s: %s' % (type(exc).__name__, exc))
+        return False
 
 
 def take_support_item(data_dir, product_id):
@@ -186,9 +370,11 @@ def register_store_support(app, data_dir, load_orders, save_orders,
             return fn(*args, **kwargs)
         return wrapped
 
-    def candidates_for(orders, target, order_id):
-        """Paid direct-link orders that handed out this email *and* belong to caller."""
+    def candidates_for(orders, target, order_id, buyer_email=None):
+        """Pedidos pagos deste comprador (email verificado na sessão) que entregaram
+        esta conta. A prova de compra vem do servidor, não do navegador."""
         target = _clean(target).lower()
+        owner = _clean(buyer_email).lower()
         found = []
         for order in orders:
             if not isinstance(order, dict):
@@ -197,17 +383,18 @@ def register_store_support(app, data_dir, load_orders, save_orders,
                 continue
             if order.get('delivery_mode') != 'direct-link':
                 continue
+            # O pedido tem que ser do email verificado nesta sessão.
+            if not owner or _clean(order.get('customer_email')).lower() != owner:
+                continue
             if _clean(order.get('delivered_email')).lower() != target:
                 continue
             if order_id and order.get('id') != order_id:
-                continue
-            if not guest_order_allowed(order):
                 continue
             found.append(order)
         found.sort(key=lambda order: order.get('paid_at') or order.get('created_at') or 0, reverse=True)
         return found
 
-    def _was_previous_email(order, target, order_id):
+    def _was_previous_email(order, target, order_id, buyer_email=None):
         """O cliente informou uma conta que já foi trocada por um suporte anterior?"""
         if not isinstance(order, dict):
             return False
@@ -218,21 +405,18 @@ def register_store_support(app, data_dir, load_orders, save_orders,
         history = order.get('support_requests')
         if not isinstance(history, list):
             return False
-        # Só revela o histórico para quem comprovou ser o dono do pedido.
-        if not guest_order_allowed(order):
+        # Só revela o histórico para o dono verificado do pedido.
+        owner = _clean(buyer_email).lower()
+        if not owner or _clean(order.get('customer_email')).lower() != owner:
             return False
         target = _clean(target).lower()
         return any(isinstance(e, dict) and _clean(e.get('previous_email')).lower() == target
                    for e in history)
 
-    def in_window_accounts(orders, buyer_email):
-        """Contas entregues ao comprador que ainda estão no prazo de troca.
-
-        Só entra na lista o pedido cujo recibo o navegador comprovou
-        (``guest_order_allowed``), então ninguém vê a conta de outra pessoa.
-        """
+    def buyer_orders(orders, buyer_email):
+        """Pedidos pagos do email verificado (a prova vem da sessão, não do navegador)."""
         target = _clean(buyer_email).lower()
-        rows = []
+        found = []
         for order in orders:
             if not isinstance(order, dict):
                 continue
@@ -242,9 +426,14 @@ def register_store_support(app, data_dir, load_orders, save_orders,
                 continue
             if _clean(order.get('customer_email')).lower() != target:
                 continue
+            found.append(order)
+        return found
+
+    def in_window_accounts(orders, buyer_email):
+        """Contas entregues ao comprador que ainda estão no prazo de troca."""
+        rows = []
+        for order in buyer_orders(orders, buyer_email):
             if not order.get('delivered_email') or not order.get('delivered_password'):
-                continue
-            if not guest_order_allowed(order):
                 continue
             if not access_active(order):
                 continue
@@ -264,37 +453,131 @@ def register_store_support(app, data_dir, load_orders, save_orders,
         rows.sort(key=lambda row: row.get('access_days_left') or 0)
         return rows
 
-    @bp.post('/api/loja/suporte/contas')
-    def list_support_accounts():
-        """Etapa 1: o cliente informa o email da compra e recebe as contas no prazo."""
+    def require_session():
+        """Email verificado desta sessão (cookie do servidor), ou None."""
+        return session_email(data_dir)
+
+    # ── Etapa 1: pedir o código por email ───────────────────────────────────
+    @bp.post('/api/loja/suporte/codigo')
+    def request_code():
+        # Resposta sempre igual: não revela se o email existe na loja.
         host_guard()
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict):
             return jsonify(success=False, message='Dados inválidos.'), 400
-        buyer_email = _clean(data.get('email') or data.get('buyer_email')).lower()
-        if not buyer_email or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', buyer_email):
+        email_addr = _clean(data.get('email')).lower()
+        if not email_addr or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email_addr):
             return jsonify(success=False, message='Informe o email usado na compra.'), 400
 
+        now = _now()
+        key = _email_key(email_addr)
+        with _lock:
+            codes = load_codes(data_dir)
+            # limpa códigos vencidos
+            for old_key in [k for k, v in codes.items()
+                            if not isinstance(v, dict) or (v.get('expires_at') or 0) <= now]:
+                codes.pop(old_key, None)
+            recent = [t for t in (codes.get(key, {}).get('sent_at') or []) if now - t < CODE_THROTTLE_SECONDS]
+            if len(recent) >= CODE_MAX_PER_WINDOW:
+                return jsonify(success=False, code='limite_codigos',
+                               message='Você pediu muitos códigos agora. Aguarde alguns minutos e tente de novo.'), 429
+            recent.append(now)
+            code = '%06d' % secrets.randbelow(1000000)
+            codes[key] = {
+                'hash': _hash_code(email_addr, code),
+                'expires_at': now + CODE_TTL_SECONDS,
+                'attempts': 0,
+                'sent_at': recent,
+            }
+            save_codes(data_dir, codes)
+
+        has_orders = bool(buyer_orders(load_orders(), email_addr))
+        sent = False
+        if has_orders:
+            sent = _send_code_email(email_addr, code, CODE_TTL_SECONDS // 60)
+        if not has_orders:
+            print('[suporte-codigo] nenhum pedido para %s — codigo nao enviado' % email_addr)
+        if has_orders and not sent:
+            return jsonify(success=False, code='falha_envio',
+                           message='Não conseguimos enviar o email agora. Tente novamente em instantes.'), 502
+        return jsonify(success=True, message=MESSAGE_CODE_SENT,
+                       expires_in=CODE_TTL_SECONDS, email=email_addr)
+
+    # ── Etapa 2: confirmar o código e abrir a sessão ────────────────────────
+    @bp.post('/api/loja/suporte/verificar')
+    def verify_code():
+        host_guard()
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify(success=False, message='Dados inválidos.'), 400
+        email_addr = _clean(data.get('email')).lower()
+        code = re.sub(r'\D', '', str(data.get('code') or ''))[:6]
+        if not email_addr or len(code) != 6:
+            return jsonify(success=False, message=MESSAGE_CODE_INVALID), 400
+
+        now = _now()
+        key = _email_key(email_addr)
+        with _lock:
+            codes = load_codes(data_dir)
+            rec = codes.get(key)
+            if not isinstance(rec, dict) or (rec.get('expires_at') or 0) <= now:
+                return jsonify(success=False, message=MESSAGE_CODE_INVALID), 400
+            if (rec.get('attempts') or 0) >= CODE_MAX_ATTEMPTS:
+                codes.pop(key, None)
+                save_codes(data_dir, codes)
+                return jsonify(success=False, code='muitas_tentativas',
+                               message='Muitas tentativas. Peça um código novo.'), 429
+            if not hmac_compare(rec.get('hash') or '', _hash_code(email_addr, code)):
+                rec['attempts'] = (rec.get('attempts') or 0) + 1
+                codes[key] = rec
+                save_codes(data_dir, codes)
+                return jsonify(success=False, message=MESSAGE_CODE_INVALID), 400
+            codes.pop(key, None)  # código é de uso único
+            save_codes(data_dir, codes)
+
+        token = create_session(data_dir, email_addr)
+        resp = jsonify(success=True, email=email_addr, message='Email verificado.',
+                       accounts=in_window_accounts(load_orders(), email_addr),
+                       window_days=ACCESS_DAYS)
+        set_session_cookie(resp, token)
+        return resp
+
+    # ── Sessão: consultar e encerrar ────────────────────────────────────────
+    @bp.get('/api/loja/suporte/sessao')
+    def read_session():
+        host_guard()
+        email_addr = require_session()
+        if not email_addr:
+            return jsonify(success=True, verified=False, accounts=[], window_days=ACCESS_DAYS)
+        return jsonify(success=True, verified=True, email=email_addr,
+                       accounts=in_window_accounts(load_orders(), email_addr),
+                       expired=0, window_days=ACCESS_DAYS)
+
+    @bp.post('/api/loja/suporte/sair')
+    def leave_session():
+        host_guard()
+        drop_session(data_dir)
+        resp = jsonify(success=True)
+        resp.delete_cookie(SESSION_COOKIE_NAME, path='/')
+        return resp
+
+    # ── Etapa 3: listar contas do email verificado ──────────────────────────
+    @bp.post('/api/loja/suporte/contas')
+    def list_support_accounts():
+        host_guard()
+        email_addr = require_session()
+        if not email_addr:
+            return jsonify(success=False, code='nao_verificado',
+                           message='Confirme o email da compra para ver suas contas.'), 401
         orders = load_orders()
-        accounts = in_window_accounts(orders, buyer_email)
+        accounts = in_window_accounts(orders, email_addr)
         if not accounts:
-            # Distingue "não achei a compra" de "o prazo já acabou".
-            expired = 0
-            for order in orders:
-                if not isinstance(order, dict):
-                    continue
-                if _clean(order.get('customer_email')).lower() != buyer_email:
-                    continue
-                if order.get('status') != 'paid' or order.get('delivery_mode') != 'direct-link':
-                    continue
-                if not guest_order_allowed(order):
-                    continue
-                if not access_active(order):
-                    expired += 1
+            expired = sum(1 for o in buyer_orders(orders, email_addr) if not access_active(o))
             return jsonify(success=True, accounts=[], expired=expired, window_days=ACCESS_DAYS,
+                           email=email_addr,
                            message=(MESSAGE_OUT_OF_WINDOW if expired else MESSAGE_NO_ORDER))
         return jsonify(success=True, accounts=accounts, expired=0,
-                       window_days=ACCESS_DAYS, message='')
+                       window_days=ACCESS_DAYS, message='', email=email_addr)
 
     def mark_old_stock_item(product_id, order_id, when):
         stock = load_stock()
@@ -328,12 +611,19 @@ def register_store_support(app, data_dir, load_orders, save_orders,
                            message=('Confirme que você testou o login e que ele realmente '
                                     'não funciona antes de solicitar a troca.')), 400
 
+        # A prova de compra é do servidor: só troca quem verificou o email por código.
+        buyer_email = require_session()
+        if not buyer_email:
+            return jsonify(success=False, code='nao_verificado',
+                           message=('Confirme o email da compra antes de solicitar '
+                                    'a troca.')), 401
+
         orders = load_orders()
-        matches = candidates_for(orders, current_email, order_id)
+        matches = candidates_for(orders, current_email, order_id, buyer_email)
         if not matches:
             # Email já trocado? Avisa em vez do genérico "compra não encontrada".
-            if any(_was_previous_email(o, current_email, order_id) for o in orders
-                   if isinstance(o, dict)):
+            if any(_was_previous_email(o, current_email, order_id, buyer_email)
+                   for o in orders if isinstance(o, dict)):
                 return jsonify(success=False, message=MESSAGE_OLD_EMAIL, code='email_antigo'), 404
             return jsonify(success=False, message=MESSAGE_NO_ORDER), 404
         order = matches[0]

@@ -1399,7 +1399,7 @@
       <div id="loja-tab-suporte" style="display:none">
         <section class="platforms-section" style="padding:22px 24px;">
           <div class="section-title" style="margin-bottom:8px">✦ Suporte ✦</div>
-          <p class="section-subtitle" style="margin-bottom:14px">Informe o email usado na compra para ver as contas que ainda têm direito à troca. Atendimento no mesmo navegador da compra.</p>
+          <p class="section-subtitle" style="margin-bottom:14px">Informe o email usado na compra. Enviamos um código de verificação para esse email e mostramos as contas que ainda têm direito à troca. Funciona em qualquer navegador ou aba anônima.</p>
 
           <div style="background:rgba(248,113,113,0.12);border:1px solid rgba(248,113,113,0.45);padding:12px 14px;border-radius:10px;font-size:0.82rem;color:#fecaca;margin-bottom:14px;line-height:1.55">
             <strong style="color:#f87171">⚠️ Antes de pedir a troca</strong><br>
@@ -1416,16 +1416,41 @@
             <div class="form-group">
               <label class="form-label" for="sup-buyer-email">✉ Email usado na compra</label>
               <input type="email" id="sup-buyer-email" class="form-input" placeholder="seu@email.com"
-                onkeydown="if(event.key==='Enter') buscarContasSuporte()"/>
+                autocomplete="email"
+                onkeydown="if(event.key==='Enter') pedirCodigoSuporte()"/>
             </div>
-            <button class="btn-primary" id="sup-lookup-btn" onclick="buscarContasSuporte()">🔍 Ver minhas contas</button>
+            <button class="btn-primary" id="sup-lookup-btn" onclick="pedirCodigoSuporte()">📨 Enviar código de verificação</button>
           </div>
 
-          <!-- Etapa 2: contas no prazo -->
+          <!-- Etapa 2: código de verificação -->
           <div id="sup-step2" style="display:none">
+            <div style="font-weight:800;color:var(--gold-light);font-size:0.9rem;margin-bottom:4px">Digite o código enviado por email</div>
+            <div id="sup-code-dest" style="font-size:0.78rem;color:var(--text-muted);margin-bottom:10px"></div>
+            <div class="form-group">
+              <label class="form-label" for="sup-code-input">🔐 Código de 6 dígitos</label>
+              <input type="text" id="sup-code-input" class="form-input" placeholder="000000"
+                inputmode="numeric" maxlength="6" autocomplete="one-time-code"
+                style="letter-spacing:6px;font-size:1.1rem;text-align:center"
+                onkeydown="if(event.key==='Enter') verificarCodigoSuporte()"/>
+            </div>
+            <button class="btn-primary" id="sup-verify-btn" onclick="verificarCodigoSuporte()">✅ Confirmar código</button>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px">
+              <button onclick="pedirCodigoSuporte(true)" style="background:transparent;border:1px solid var(--border);color:var(--text-muted);padding:8px 14px;border-radius:8px;cursor:pointer;font-size:0.75rem">↻ Reenviar código</button>
+              <button onclick="voltarEtapaSuporte(1)" style="background:transparent;border:1px solid var(--border);color:var(--text-muted);padding:8px 14px;border-radius:8px;cursor:pointer;font-size:0.75rem">↩ Trocar email</button>
+            </div>
+          </div>
+
+          <!-- Etapa 3: contas no prazo -->
+          <div id="sup-step3" style="display:none">
             <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px">
-              <div style="font-weight:800;color:var(--gold-light);font-size:0.9rem">Contas com direito à troca</div>
-              <button onclick="voltarEtapaSuporte()" style="background:transparent;border:1px solid var(--border);color:var(--text-muted);padding:6px 12px;border-radius:8px;cursor:pointer;font-size:0.75rem">↩ Trocar email</button>
+              <div>
+                <div style="font-weight:800;color:var(--gold-light);font-size:0.9rem">Contas com direito à troca</div>
+                <div id="sup-owner" style="font-size:0.75rem;color:var(--text-muted);margin-top:2px"></div>
+              </div>
+              <div style="display:flex;gap:8px;flex-wrap:wrap">
+                <button onclick="atualizarContasSuporte()" style="background:transparent;border:1px solid var(--border);color:var(--text-muted);padding:6px 12px;border-radius:8px;cursor:pointer;font-size:0.75rem">↻ Atualizar</button>
+                <button onclick="sairSuporte()" style="background:transparent;border:1px solid var(--border);color:var(--text-muted);padding:6px 12px;border-radius:8px;cursor:pointer;font-size:0.75rem">🚪 Sair</button>
+              </div>
             </div>
             <div id="sup-accounts"></div>
           </div>
@@ -3645,6 +3670,11 @@
           }
         } catch(e){}
       }
+      if (name === 'suporte') {
+        // A prova de compra vive no servidor: retoma a sessão já verificada,
+        // inclusive em aba anônima ou outro navegador.
+        checarSessaoSuporte();
+      }
     }
 
     async function buscarHistorico() {
@@ -3817,50 +3847,160 @@
         </div>`;
     }
 
-    // ETAPA 1 — cliente informa o email usado na compra
+    // ── Suporte: a prova de compra fica no servidor (sessão por cookie) ──
     let supBuyerEmail = '';
     let supAccounts = [];
+    let supVerified = false;
 
-    async function buscarContasSuporte() {
-      const email = document.getElementById('sup-buyer-email').value.trim().toLowerCase();
-      const info  = document.getElementById('sup-info');
-      const res   = document.getElementById('sup-results');
-      const btn   = document.getElementById('sup-lookup-btn');
-      if (!email) { info.textContent = '❌ Digite o email usado na compra.'; return; }
-      const original = btn.textContent;
-      btn.disabled = true; btn.textContent = 'Buscando...';
-      info.textContent = '⏳ Procurando suas compras...';
-      res.innerHTML = '';
+    function supInfo(msg, cor) {
+      const el = document.getElementById('sup-info');
+      if (!el) return;
+      el.textContent = msg || '';
+      el.style.color = cor || 'var(--text-muted)';
+    }
+
+    function supShowStep(n) {
+      [1, 2, 3].forEach(function (i) {
+        const el = document.getElementById('sup-step' + i);
+        if (el) el.style.display = (i === n) ? 'block' : 'none';
+      });
+    }
+
+    // ETAPA 1 — pedir o código de verificação para o email da compra
+    async function pedirCodigoSuporte(reenvio) {
+      const input = document.getElementById('sup-buyer-email');
+      const email = (supBuyerEmail || (input ? input.value : '') || '').trim().toLowerCase();
+      if (!email || email.indexOf('@') < 1) { supInfo('❌ Digite o email usado na compra.', '#f87171'); return; }
+      supBuyerEmail = email;
+      const btn = document.getElementById('sup-lookup-btn');
+      if (btn && !reenvio) { btn.disabled = true; btn.textContent = 'Enviando...'; }
+      supInfo('⏳ Enviando código de verificação...', 'var(--text-muted)');
+      try {
+        const r = await fetch('/api/loja/suporte/codigo', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: email })
+        });
+        const j = await r.json().catch(function () { return {}; });
+        if (!j.success) {
+          supInfo('❌ ' + (j.message || 'Não foi possível enviar o código agora.'), '#f87171');
+          return;
+        }
+        supInfo(j.message || 'Código enviado. Confira seu email.', 'var(--gold-light)');
+        const dest = document.getElementById('sup-code-dest');
+        if (dest) dest.textContent = 'Enviamos para ' + email + '. O código vale por 15 minutos.';
+        const codeInput = document.getElementById('sup-code-input');
+        if (codeInput) { codeInput.value = ''; }
+        supShowStep(2);
+        if (codeInput) codeInput.focus();
+        showToast('📨 Código enviado para ' + email);
+      } catch (e) {
+        supInfo('❌ Erro de conexão. Tente novamente.', '#f87171');
+      } finally {
+        if (btn && !reenvio) { btn.disabled = false; btn.textContent = '📨 Enviar código de verificação'; }
+      }
+    }
+
+    // ETAPA 2 — confirmar o código: o servidor abre a sessão (cookie httpOnly)
+    async function verificarCodigoSuporte() {
+      const el = document.getElementById('sup-code-input');
+      const code = (el ? el.value : '').replace(/\D/g, '');
+      if (code.length !== 6) { supInfo('❌ Digite os 6 dígitos do código.', '#f87171'); return; }
+      const btn = document.getElementById('sup-verify-btn');
+      if (btn) { btn.disabled = true; btn.textContent = 'Verificando...'; }
+      supInfo('⏳ Verificando o código...', 'var(--text-muted)');
+      try {
+        const r = await fetch('/api/loja/suporte/verificar', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: supBuyerEmail, code: code })
+        });
+        const j = await r.json().catch(function () { return {}; });
+        if (!j.success) {
+          supInfo('❌ ' + (j.message || 'Código inválido ou expirado.'), '#f87171');
+          return;
+        }
+        supVerified = true;
+        supBuyerEmail = (j.email || supBuyerEmail).toLowerCase();
+        supAccounts = j.accounts || [];
+        supInfo('', 'var(--text-muted)');
+        const owner = document.getElementById('sup-owner');
+        if (owner) owner.textContent = 'Email verificado: ' + supBuyerEmail;
+        renderContasSuporte(supAccounts);
+        showToast('✓ Email verificado');
+      } catch (e) {
+        supInfo('❌ Erro de conexão. Tente novamente.', '#f87171');
+      } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '✅ Confirmar código'; }
+      }
+    }
+
+    // Ao abrir a aba, retoma a sessão já verificada (vale em aba anônima também)
+    async function checarSessaoSuporte() {
+      try {
+        const r = await fetch('/api/loja/suporte/sessao', { method: 'GET', credentials: 'same-origin' });
+        const j = await r.json().catch(function () { return {}; });
+        if (j && j.verified && j.email) {
+          supVerified = true;
+          supBuyerEmail = String(j.email).toLowerCase();
+          supAccounts = j.accounts || [];
+          const input = document.getElementById('sup-buyer-email');
+          if (input) input.value = supBuyerEmail;
+          const owner = document.getElementById('sup-owner');
+          if (owner) owner.textContent = 'Email verificado: ' + supBuyerEmail;
+          renderContasSuporte(supAccounts);
+          return;
+        }
+      } catch (e) { /* sem sessão: segue para a etapa 1 */ }
+      supShowStep(1);
+    }
+
+    async function atualizarContasSuporte() {
+      supInfo('⏳ Atualizando...', 'var(--text-muted)');
       try {
         const r = await fetch('/api/loja/suporte/contas', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email: email, order_access_tokens: lojaOrderTokens })
+          body: JSON.stringify({})
         });
-        const j = await r.json().catch(() => ({}));
-        if (!j.success) {
-          info.textContent = '❌ ' + (j.message || 'Não foi possível buscar suas compras.');
+        const j = await r.json().catch(function () { return {}; });
+        if (r.status === 401 || j.code === 'nao_verificado') {
+          supVerified = false;
+          supShowStep(1);
+          supInfo('❌ Sua verificação expirou. Informe o email da compra novamente.', '#f87171');
           return;
         }
-        supBuyerEmail = email;
+        if (!j.success) { supInfo('❌ ' + (j.message || 'Não foi possível atualizar.'), '#f87171'); return; }
         supAccounts = j.accounts || [];
-        if (!supAccounts.length) {
-          info.textContent = '❌ ' + (j.message || 'Nenhuma conta com direito à troca.');
-          return;
-        }
-        info.textContent = '';
+        supInfo(j.accounts && j.accounts.length ? '' : ('❌ ' + (j.message || 'Nenhuma conta com direito à troca.')), '#f87171');
         renderContasSuporte(supAccounts);
       } catch (e) {
-        info.textContent = '❌ Erro de conexão.';
-      } finally {
-        btn.disabled = false; btn.textContent = original;
+        supInfo('❌ Erro de conexão.', '#f87171');
       }
     }
 
+    async function sairSuporte() {
+      try {
+        await fetch('/api/loja/suporte/sair', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+      } catch (e) { /* ignora */ }
+      supVerified = false; supAccounts = []; supBuyerEmail = '';
+      const input = document.getElementById('sup-buyer-email');
+      if (input) input.value = '';
+      document.getElementById('sup-results').innerHTML = '';
+      supInfo('Você saiu. Informe o email da compra para ver suas contas.', 'var(--text-muted)');
+      supShowStep(1);
+      showToast('Sessão encerrada');
+    }
+
     function renderContasSuporte(accounts) {
-      document.getElementById('sup-step1').style.display = 'none';
-      document.getElementById('sup-step2').style.display = 'block';
+      supShowStep(3);
       const box = document.getElementById('sup-accounts');
+      if (!box) return;
+      if (!accounts || !accounts.length) {
+        box.innerHTML = '<div style="background:rgba(248,113,113,0.10);border:1px solid rgba(248,113,113,0.35);border-radius:10px;padding:14px;font-size:0.82rem;color:#fecaca">' +
+          'Nenhuma conta com direito à troca para este email. Confira se o email é o mesmo usado no pagamento.</div>';
+        return;
+      }
       box.innerHTML = accounts.map(function (a, i) {
         const dias = (a.access_days_left === 0 || a.access_days_left) ? Number(a.access_days_left) : null;
         const corDias = dias === 0 ? '#f87171' : (dias !== null && dias <= 5 ? '#fbbf24' : '#4ade80');
@@ -3877,6 +4017,7 @@
                 <div style="font-size:0.72rem;color:var(--text-muted);margin-top:4px">
                   Pedido: ${escapeHtml(a.order_id || '')}${a.exchanges ? ' · ' + a.exchanges + (a.exchanges === 1 ? ' troca feita' : ' trocas feitas') : ''}
                 </div>
+                ${a.pending ? '<div style="font-size:0.72rem;color:#fbbf24;margin-top:4px">⏳ Pedido de troca em atendimento</div>' : ''}
               </div>
               <button onclick="pedirSuporte(${i})"
                 style="background:linear-gradient(135deg,#7f1d1d,#dc2626);color:#fff;border:none;padding:10px 16px;border-radius:8px;cursor:pointer;font-family:'Cinzel',serif;font-size:0.78rem;letter-spacing:1px;white-space:nowrap">
@@ -3887,25 +4028,29 @@
       }).join('');
     }
 
-    function voltarEtapaSuporte() {
-      document.getElementById('sup-step2').style.display = 'none';
-      document.getElementById('sup-step1').style.display = 'block';
-      document.getElementById('sup-results').innerHTML = '';
-      document.getElementById('sup-info').textContent = '';
+    function voltarEtapaSuporte(n) {
+      if (n === 1) {
+        document.getElementById('sup-results').innerHTML = '';
+        supInfo('', 'var(--text-muted)');
+        supShowStep(1);
+        const input = document.getElementById('sup-buyer-email');
+        if (input) input.focus();
+        return;
+      }
+      supShowStep(2);
     }
 
-    // ETAPA 2 — cliente escolhe a conta, confirma que testou e solicita a troca
+    // ETAPA 3 — cliente escolhe a conta, confirma que testou e solicita a troca
     async function pedirSuporte(index) {
       const acc = supAccounts[index];
       if (!acc) return;
-      const info = document.getElementById('sup-info');
-      const res  = document.getElementById('sup-results');
+      if (!supVerified) { supShowStep(1); supInfo('❌ Confirme o email da compra antes de solicitar a troca.', '#f87171'); return; }
 
       if (!confirm('Você testou o login ' + acc.delivered_email + ' e ele realmente não funciona?\n\n' +
         'Solicitações indevidas ou com indício de fraude podem cancelar o seu acesso, sem reembolso.')) return;
 
-      info.textContent = '⏳ Cancelando o link antigo e liberando um login novo...';
-      res.innerHTML = '';
+      supInfo('⏳ Cancelando o link antigo e liberando um login novo...', 'var(--text-muted)');
+      document.getElementById('sup-results').innerHTML = '';
       try {
         const r = await fetch('/api/loja/suporte', {
           method: 'POST',
@@ -3913,20 +4058,24 @@
           body: JSON.stringify({
             current_email: acc.delivered_email,
             order_id: acc.order_id,
-            confirmed_checked: true,
-            order_access_tokens: lojaOrderTokens
+            confirmed_checked: true
           })
         });
-        const j = await r.json().catch(() => ({}));
-        if (!j.success) {
-          const msg = j.message || 'Não foi possível solicitar a troca.';
-          info.textContent = (j.code === 'fora_do_prazo' ? '⏰ ' : '❌ ') + msg;
+        const j = await r.json().catch(function () { return {}; });
+        if (r.status === 401 || j.code === 'nao_verificado') {
+          supVerified = false;
+          supShowStep(1);
+          supInfo('❌ Sua verificação expirou. Informe o email da compra e receba um novo código.', '#f87171');
           return;
         }
-        info.textContent = '✓ Troca concluída' + (j.support_at_label ? ' em ' + j.support_at_label : '') + '. Use o novo acesso abaixo.';
-        res.innerHTML = renderSupportResult(j);
+        if (!j.success) {
+          const msg = j.message || 'Não foi possível solicitar a troca.';
+          supInfo((j.code === 'fora_do_prazo' ? '⏰ ' : '❌ ') + msg, '#f87171');
+          return;
+        }
+        supInfo('✓ Troca concluída' + (j.support_at_label ? ' em ' + j.support_at_label : '') + '. Use o novo acesso abaixo.', 'var(--gold-light)');
+        document.getElementById('sup-results').innerHTML = renderSupportResult(j);
         showToast('✓ Novo login liberado');
-        // Atualiza a lista: a conta anterior deixou de existir.
         supAccounts[index] = Object.assign({}, acc, {
           delivered_email: j.delivered_email,
           exchanges: (acc.exchanges || 0) + 1,
@@ -3935,7 +4084,7 @@
         });
         renderContasSuporte(supAccounts);
       } catch (e) {
-        info.textContent = '❌ Erro de conexão.';
+        supInfo('❌ Erro de conexão.', '#f87171');
       }
     }
 
