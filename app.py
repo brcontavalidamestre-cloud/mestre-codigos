@@ -1852,8 +1852,15 @@ PLATFORM_CONFIG = {
         "type": "link"
     },
     # ── DISNEY+: código de acesso (PT/EN/ES) ──────────────────────────────────
+    # A Disney+/MyDisney envia o código por DOIS remetentes. Procurar apenas
+    # disneyplus.com fazia o código de member.services@disneyaccount.com nunca
+    # aparecer na consulta.
     "disney": {
         "from_keyword": "disneyplus.com",
+        "from_keywords": [
+            "disneyaccount.com",
+            "mydisney",
+        ],
         "subject_keywords": [
             # Português
             "digo de acesso",
@@ -1865,13 +1872,29 @@ PLATFORM_CONFIG = {
             "codigo de acesso unico para o disney+",
             "código de acesso único disney+",
             "codigo de acesso unico disney+",
+            "código de verificacao disney",
+            "codigo de verificacao disney",
+            "código de verificação disney",
+            "codigo de verificacao do disney",
+            "código de verificação do disney+",
+            "codigo de verificacao do disney+",
+            "código de acesso mydisney",
+            "codigo de acesso mydisney",
+            "seu código de acesso",
+            "seu codigo de acesso",
             # Inglês
             "your one-time passcode for disney+",
+            "your one-time passcode",
+            "one-time passcode",
             "your disney+ verification code",
             "disney+ verification code",
+            "your verification code",
             "your disney+ access code",
             "disney+ access code",
             "disney+ one-time passcode",
+            "disney passcode",
+            "mydisney verification code",
+            "your mydisney code",
             # Espanhol
             "tu código de acceso disney+",
             "tu codigo de acceso disney+",
@@ -1881,7 +1904,20 @@ PLATFORM_CONFIG = {
             "codigo de acceso disney+",
             "tu código de acceso de disney+",
             "tu código de acceso único para disney+",
-            "tu codigo de acceso unico para disney+"
+            "tu codigo de acceso unico para disney+",
+            "código de verificación disney+",
+            "codigo de verificacion disney+",
+        ],
+        # Rede de segurança: se o assunto não bater, procura estas frases no corpo.
+        "body_keywords": [
+            "código de acesso",
+            "codigo de acesso",
+            "código de verificação",
+            "codigo de verificacao",
+            "one-time passcode",
+            "verification code",
+            "código de acceso",
+            "codigo de acceso",
         ],
         "negative_keywords": [
             "we noticed a new login",
@@ -1892,7 +1928,10 @@ PLATFORM_CONFIG = {
             "mydisney was updated",
             "complete your disney+ subscription",
             "sabia que o disney+ tem beneficios",
-            "sabia que o disney+ tem benefícios"
+            "sabia que o disney+ tem benefícios",
+            "atualizar sua residencia",
+            "update your disney+ home",
+            "update your disney+ household",
         ],
         "name": "Disney+",
         "type": "code"
@@ -9149,15 +9188,15 @@ def api_keepalive():
 
 # Isolated per-service access links (Netflix, Disney+): central host only.
 from netflix_links import register_links, strict_email_context, exact_email_match
-from netflix_search import make_batch_search
+from netflix_search import make_batch_search, make_disney_batch_search
 register_links(app, _data_dir, search_code_unified,
     search_alls={
         'netflix': make_batch_search(PLATFORM_CONFIG, get_imap_accounts,
             _batch_search_mailbox, _fetch_and_extract, _get_spam_boxes, _targeted_body_extract,
             from_keyword='netflix.com'),
-        'disney': make_batch_search(PLATFORM_CONFIG, get_imap_accounts,
-            _batch_search_mailbox, _fetch_and_extract, _get_spam_boxes, _targeted_body_extract,
-            from_keyword='disneyplus.com'),
+        # Disney+ chega por disneyplus.com e por disneyaccount.com (MyDisney).
+        'disney': make_disney_batch_search(PLATFORM_CONFIG, get_imap_accounts,
+            _batch_search_mailbox, _fetch_and_extract, _get_spam_boxes, _targeted_body_extract),
     })
 
 # Central stock report reads the store's authoritative sales without altering delivery.

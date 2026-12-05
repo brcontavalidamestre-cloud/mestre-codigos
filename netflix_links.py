@@ -68,6 +68,9 @@ SERVICES = {
 DEFAULT_SERVICE = 'netflix'
 SERVICE_ORDER = ('netflix', 'disney')
 
+# Validade máxima de um link de acesso, em dias.
+MAX_LINK_DAYS = 30
+
 # Backwards-compatible module level names (older imports still work).
 NETFLIX_PLATFORMS = SERVICES['netflix']['platforms']
 NETFLIX_FILTER_LABELS = SERVICES['netflix']['labels']
@@ -146,7 +149,21 @@ def register_links(app, data_dir, search, search_alls=None):
             token TEXT NOT NULL, digest TEXT NOT NULL UNIQUE,
             created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
             last_query REAL NOT NULL DEFAULT 0, owner TEXT NOT NULL DEFAULT '',
+            client_name TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL DEFAULT 0,
             PRIMARY KEY (email, service))''')
+
+    def ensure_link_columns(conn):
+        """Acrescenta as colunas novas sem tocar nos dados já gravados.
+
+        ALTER TABLE ADD COLUMN preserva todas as linhas existentes. ``expires_at``
+        fica 0 (sem prazo) nos links antigos, então nenhum link que já está com o
+        cliente deixa de funcionar por causa desta migração.
+        """
+        columns = {row[1] for row in conn.execute('PRAGMA table_info(links)')}
+        if 'client_name' not in columns:
+            conn.execute("ALTER TABLE links ADD COLUMN client_name TEXT NOT NULL DEFAULT ''")
+        if 'expires_at' not in columns:
+            conn.execute('ALTER TABLE links ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0')
 
     def rebuild_links_table(conn, columns):
         # Keep a byte copy of the live database right before touching the table.
@@ -160,8 +177,10 @@ def register_links(app, data_dir, search, search_alls=None):
         create_links_table(conn)
         owner = "coalesce(owner,'')" if 'owner' in columns else "''"
         last_query = 'coalesce(last_query,0)' if 'last_query' in columns else '0'
-        conn.execute(f'''INSERT INTO links(email,service,token,digest,created_at,updated_at,last_query,owner)
-            SELECT email,'netflix',token,digest,created_at,updated_at,{last_query},{owner}
+        client_name = "coalesce(client_name,'')" if 'client_name' in columns else "''"
+        expires_at = 'coalesce(expires_at,0)' if 'expires_at' in columns else '0'
+        conn.execute(f'''INSERT INTO links(email,service,token,digest,created_at,updated_at,last_query,owner,client_name,expires_at)
+            SELECT email,'netflix',token,digest,created_at,updated_at,{last_query},{owner},{client_name},{expires_at}
             FROM links_legacy''')
         conn.execute('DROP TABLE links_legacy')
 
@@ -190,6 +209,8 @@ def register_links(app, data_dir, search, search_alls=None):
                                 name TEXT NOT NULL, password_hash TEXT NOT NULL,
                                 created_at INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 1,
                                 active INTEGER NOT NULL DEFAULT 1)''')
+                            # Migração não destrutiva: só acrescenta colunas novas.
+                            ensure_link_columns(conn)
                             conn.execute('CREATE INDEX IF NOT EXISTS links_owner_idx ON links(owner)')
                             conn.execute('CREATE INDEX IF NOT EXISTS links_service_idx ON links(service)')
                             conn.execute('''CREATE TABLE IF NOT EXISTS netflix_login_attempts (
@@ -263,11 +284,43 @@ def register_links(app, data_dir, search, search_alls=None):
 
     def row_payload(row):
         cfg = SERVICES[normalize_service(row['service'] if 'service' in row.keys() else DEFAULT_SERVICE)]
+        keys = row.keys()
+        expires_at = int(row['expires_at'] or 0) if 'expires_at' in keys else 0
+        now = int(time.time())
+        # expires_at == 0 significa "sem prazo" (links criados antes deste recurso).
+        expired = bool(expires_at) and expires_at <= now
+        days_left = None
+        if expires_at:
+            days_left = max(0, int((expires_at - now + 86399) // 86400))
         return {'email': row['email'], 'service': normalize_service(row['service']),
                 'service_name': cfg['name'],
                 'url': 'https://' + HOST + cfg['path'] + '#' + row['token'],
                 'created_at': row['created_at'], 'updated_at': row['updated_at'],
-                'manager': row['manager'] if 'manager' in row.keys() else ('admin' if not row['owner'] else '')}
+                'client_name': (row['client_name'] or '') if 'client_name' in keys else '',
+                'expires_at': expires_at,
+                'expires_label': time.strftime('%d/%m/%Y %H:%M',
+                                               time.localtime(expires_at)) if expires_at else '',
+                'expired': expired,
+                'days_left': days_left,
+                'manager': row['manager'] if 'manager' in keys else ('admin' if not row['owner'] else '')}
+
+    def parse_client_name(raw):
+        """Nome do cliente: texto simples, sem HTML, até 80 caracteres."""
+        name = re.sub(r'<[^>]*>', ' ', str(raw or ''))
+        name = re.sub(r'\s+', ' ', name).strip()
+        return name[:80]
+
+    def parse_days(raw):
+        """Validade em dias (1 a 30). Devolve None quando não informada."""
+        if raw is None or str(raw).strip() == '':
+            return None
+        try:
+            days = int(str(raw).strip())
+        except (TypeError, ValueError):
+            return None
+        if days < 1 or days > MAX_LINK_DAYS:
+            return None
+        return days
 
     def authorized_row(conn, service):
         if not host_allowed():
@@ -429,19 +482,32 @@ def register_links(app, data_dir, search, search_alls=None):
     def admin_links():
         if request.method == 'GET':
             service = requested_service()
+            status = str(request.args.get('status') or 'active').strip().lower()
+            if status not in ('active', 'expired', 'all'):
+                status = 'active'
+            now = int(time.time())
+            # expires_at = 0 => link antigo, sem prazo: sempre conta como ativo.
+            if status == 'active':
+                clause, params = "(coalesce(l.expires_at,0)=0 OR l.expires_at>?)", [now]
+            elif status == 'expired':
+                clause, params = "(coalesce(l.expires_at,0)>0 AND l.expires_at<=?)", [now]
+            else:
+                clause, params = "1=1", []
             with db() as conn:
                 if g.netflix_manager['principal']:
                     rows = conn.execute(
                         "SELECT l.*,coalesce(a.username,'admin') AS manager FROM links l "
-                        "LEFT JOIN netflix_admins a ON a.id=l.owner WHERE l.service=? "
-                        "ORDER BY l.updated_at DESC,l.email", (service,)).fetchall()
+                        "LEFT JOIN netflix_admins a ON a.id=l.owner "
+                        "WHERE l.service=? AND " + clause + " "
+                        "ORDER BY l.updated_at DESC,l.email",
+                        [service] + params).fetchall()
                 else:
                     rows = conn.execute(
-                        'SELECT l.*,? AS manager FROM links l WHERE owner=? AND service=? '
-                        'ORDER BY updated_at DESC,email',
-                        (g.netflix_manager['username'], g.netflix_manager['id'], service)).fetchall()
+                        'SELECT l.*,? AS manager FROM links l WHERE owner=? AND service=? AND '
+                        + clause + ' ORDER BY updated_at DESC,email',
+                        [g.netflix_manager['username'], g.netflix_manager['id'], service] + params).fetchall()
             return jsonify(success=True, service=service, service_name=SERVICES[service]['name'],
-                           items=[row_payload(r) for r in rows])
+                           status=status, items=[row_payload(r) for r in rows])
         data = request.get_json(silent=True) or {}
         if not isinstance(data, dict):
             return jsonify(success=False, message='Informe a lista de emails.'), 400
@@ -453,6 +519,13 @@ def register_links(app, data_dir, search, search_alls=None):
             raw = '\n'.join(str(value) for value in raw)
         if not isinstance(raw, str) or len(raw) > 60000:
             return jsonify(success=False, message='Informe até 200 emails por vez.'), 400
+        # Validade: 1 a 30 dias. Sem validade informada o link não expira.
+        raw_days = data.get('days')
+        days = parse_days(raw_days)
+        if raw_days not in (None, '') and days is None:
+            return jsonify(success=False,
+                           message='A validade deve ser de 1 a %d dias.' % MAX_LINK_DAYS), 400
+        client_name = parse_client_name(data.get('client_name'))
         candidates = [s.strip().lower() for s in re.split(r'[\s,;]+', raw) if s.strip()]
         unique = list(dict.fromkeys(candidates))
         if not batch and len(unique) != 1:
@@ -467,6 +540,7 @@ def register_links(app, data_dir, search, search_alls=None):
         with db() as conn:
             conn.execute('BEGIN IMMEDIATE')
             now = int(time.time())
+            expires_at = now + days * 86400 if days else 0
             for email in valid:
                 row = conn.execute('SELECT * FROM links WHERE email=? AND service=?', (email, service)).fetchone()
                 if row:
@@ -478,13 +552,24 @@ def register_links(app, data_dir, search, search_alls=None):
                     if not batch:
                         return jsonify(success=False, message='Este email já possui um link. Use Redefinir link.', item=row_payload(row)), 409
                     existing += 1
+                    # Atualiza nome e validade sem trocar o token já entregue.
+                    if client_name or days:
+                        changed_name = client_name or (row['client_name'] or '')
+                        changed_exp = expires_at if days else int(row['expires_at'] or 0)
+                        conn.execute(
+                            'UPDATE links SET client_name=?,expires_at=?,updated_at=? WHERE email=? AND service=?',
+                            (changed_name, changed_exp, now, email, service))
+                        row = conn.execute('SELECT * FROM links WHERE email=? AND service=?',
+                                           (email, service)).fetchone()
                     result = row_payload(row)
                     result['created'] = False
                 else:
                     token = secrets.token_urlsafe(32)
                     conn.execute(
-                        'INSERT INTO links(email,service,token,digest,created_at,updated_at,owner) VALUES(?,?,?,?,?,?,?)',
-                        (email, service, token, digest(token), now, now, g.netflix_manager['id']))
+                        'INSERT INTO links(email,service,token,digest,created_at,updated_at,owner,client_name,expires_at) '
+                        'VALUES(?,?,?,?,?,?,?,?,?)',
+                        (email, service, token, digest(token), now, now,
+                         g.netflix_manager['id'], client_name, expires_at))
                     row = conn.execute('SELECT * FROM links WHERE email=? AND service=?', (email, service)).fetchone()
                     result = row_payload(row)
                     result['created'] = True
@@ -495,6 +580,42 @@ def register_links(app, data_dir, search, search_alls=None):
                        created=len(generated) - existing, existing=existing,
                        duplicates=len(candidates) - len(unique), invalid_emails=invalid,
                        conflict_emails=conflicts), 200
+
+    @bp.post('/api/admin/netflix-links/update')
+    @manager_only
+    def admin_update_link():
+        """Edita o nome do cliente e a validade de um link, sem trocar o token."""
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify(success=False, message='Dados inválidos.'), 400
+        service = requested_service(data)
+        email = str(data.get('email', '')).strip().lower()
+        if not email:
+            return jsonify(success=False, message='Informe o email do link.'), 400
+        raw_days = data.get('days')
+        days = parse_days(raw_days)
+        if raw_days not in (None, '') and days is None:
+            return jsonify(success=False,
+                           message='A validade deve ser de 1 a %d dias.' % MAX_LINK_DAYS), 400
+        fields, params = [], []
+        if 'client_name' in data:
+            fields.append('client_name=?')
+            params.append(parse_client_name(data.get('client_name')))
+        if days:
+            fields.append('expires_at=?')
+            params.append(int(time.time()) + days * 86400)
+        if not fields:
+            return jsonify(success=False, message='Informe o nome ou a validade.'), 400
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            current = conn.execute('SELECT * FROM links WHERE email=? AND service=?', (email, service)).fetchone()
+            if not owns(current):
+                return jsonify(success=False, message='Email não cadastrado neste acesso.'), 404
+            conn.execute('UPDATE links SET ' + ','.join(fields) + ',updated_at=? WHERE email=? AND service=?',
+                         params + [int(time.time()), email, service])
+            row = conn.execute('SELECT * FROM links WHERE email=? AND service=?', (email, service)).fetchone()
+        return jsonify(success=True, service=service, item=row_payload(row),
+                       message='Link atualizado. O endereço enviado ao cliente continua o mesmo.')
 
     @bp.post('/api/admin/netflix-links/reset')
     @manager_only
@@ -555,12 +676,24 @@ def register_links(app, data_dir, search, search_alls=None):
             abort(404)
         return send_from_directory(app.static_folder, SERVICES[service]['page'])
 
+    def link_expired(row):
+        """True quando o link tem prazo e o prazo já passou (0 = sem prazo)."""
+        try:
+            expires_at = int(row['expires_at'] or 0)
+        except (KeyError, IndexError, TypeError, ValueError):
+            expires_at = 0
+        return bool(expires_at) and expires_at <= int(time.time())
+
+    EXPIRED_MESSAGE = ('O prazo deste link terminou. Peça um link novo ao administrador.')
+
     def client_access(service):
         cfg = SERVICES[service]
         with db() as conn:
             row = authorized_row(conn, service)
         if not row:
             return jsonify(success=False, message='Link inválido ou redefinido. Solicite o link atual ao administrador.'), 403
+        if link_expired(row):
+            return jsonify(success=False, message=EXPIRED_MESSAGE), 403
         return jsonify(success=True, email=row['email'], service=service, service_name=cfg['name'],
                        filters=[{'key': p, 'label': cfg['labels'][p]} for p in cfg['platforms']])
 
@@ -576,6 +709,8 @@ def register_links(app, data_dir, search, search_alls=None):
             row = authorized_row(conn, service)
             if not row:
                 return jsonify(success=False, message='Link inválido ou redefinido.'), 403
+            if link_expired(row):
+                return jsonify(success=False, message=EXPIRED_MESSAGE), 403
             supplied = request.get_json(silent=True) or {}
             if not isinstance(supplied, dict):
                 return jsonify(success=False, message='Consulta inválida.'), 400

@@ -40,10 +40,19 @@
       <label for="nfl-add-email" id="nfl-add-label">Adicionar vários emails de uma vez</label>
       <textarea id="nfl-add-email" rows="6" maxlength="60000" required placeholder="cliente1@exemplo.com&#10;cliente2@exemplo.com&#10;cliente3@exemplo.com" aria-label="Emails dos clientes"></textarea>
       <small id="nfl-add-help">Até 200 emails por vez. Use um por linha ou separe por vírgula ou ponto e vírgula. Emails já cadastrados mantêm seu link atual.</small>
+      <label for="nfl-client-name">Nome do cliente <span style="font-weight:400">(opcional)</span></label>
+      <input id="nfl-client-name" type="text" maxlength="80" placeholder="Ex.: João Silva" autocomplete="off">
+      <small>Aparece junto ao link para você identificar de quem é cada acesso.</small>
+      <label for="nfl-days">Validade do link <span style="font-weight:400">(opcional)</span></label>
+      <select id="nfl-days">
+        <option value="">Sem prazo</option>
+      </select>
+      <small>De 1 a 30 dias. Ao terminar o prazo, o link para de funcionar e vai para a aba <strong>Expirados</strong>.</small>
       <button type="submit" id="nfl-create-button">Gerar links para os emails</button>
     </form>
     <label for="nfl-search">Pesquisar email</label>
     <input id="nfl-search" type="search" placeholder="Digite parte do email…">
+    <div class="nfl-tabs nfl-status-tabs" role="tablist" aria-label="Situação dos links"></div>
     <div id="nfl-admin-status" role="status" aria-live="polite"></div>
     <div id="nfl-generated" hidden>
       <label for="nfl-generated-url">Emails e links gerados</label>
@@ -52,7 +61,7 @@
     </div>
     <div class="nfl-scroll">
       <table>
-        <thead><tr><th>Email</th><th>Criado em</th><th>Última redefinição</th><th>Responsável</th><th>Ações</th></tr></thead>
+        <thead><tr><th>Cliente</th><th>Email</th><th>Situação</th><th>Criado em</th><th>Última redefinição</th><th>Responsável</th><th>Ações</th></tr></thead>
         <tbody id="nfl-rows"></tbody>
       </table>
     </div>
@@ -74,9 +83,34 @@
 
   const el = id => section.querySelector('#' + id);
   const message = text => { el('nfl-admin-status').textContent = text; };
-  const tabBar = section.querySelector('.nfl-tabs');
+  const tabBar = section.querySelector('.nfl-tabs:not(.nfl-status-tabs)');
+  const statusBar = section.querySelector('.nfl-status-tabs');
   let items = [];
   let generatedItems = [];
+  let currentStatus = 'active';
+
+  // Validade: 1 a 30 dias.
+  const daysSelect = el('nfl-days');
+  for (let d = 1; d <= 30; d += 1) {
+    const option = document.createElement('option');
+    option.value = String(d);
+    option.textContent = d === 1 ? '1 dia' : d + ' dias';
+    daysSelect.append(option);
+  }
+
+  const STATUSES = [
+    { key: 'active', label: '✅ Ativos' },
+    { key: 'expired', label: '⏰ Expirados' }
+  ];
+  const statusButtons = STATUSES.map(cfg => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.status = cfg.key;
+    button.textContent = cfg.label;
+    button.onclick = () => { if (currentStatus !== cfg.key) switchStatus(cfg.key); };
+    statusBar.append(button);
+    return button;
+  });
 
   const tabButtons = SERVICES.map(cfg => {
     const button = document.createElement('button');
@@ -87,6 +121,14 @@
     tabBar.append(button);
     return button;
   });
+
+  function paintStatus() {
+    statusButtons.forEach(button => {
+      const active = button.dataset.status === currentStatus;
+      button.classList.toggle('nfl-tab-active', active);
+      button.setAttribute('aria-selected', String(active));
+    });
+  }
 
   function paintTabs() {
     tabButtons.forEach(button => {
@@ -103,7 +145,13 @@
   }
 
   async function api(path = '', body) {
-    const url = '/api/admin/netflix-links' + path + (body ? '' : '?service=' + encodeURIComponent(currentService));
+    let url = '/api/admin/netflix-links' + path;
+    if (body) {
+      // POST
+    } else {
+      url += '?service=' + encodeURIComponent(currentService)
+           + '&status=' + encodeURIComponent(currentStatus);
+    }
     const response = await fetch(url, {
       method: body ? 'POST' : 'GET', cache: 'no-store',
       headers: body ? { 'Content-Type': 'application/json' } : {},
@@ -134,18 +182,47 @@
     const query = el('nfl-search').value.trim().toLowerCase();
     const rows = el('nfl-rows');
     rows.replaceChildren();
-    const visible = items.filter(item => item.email.includes(query));
+    const visible = items.filter(item =>
+      item.email.includes(query) ||
+      String(item.client_name || '').toLowerCase().includes(query));
     if (!visible.length) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
-      td.colSpan = 5;
-      td.textContent = 'Nenhum email encontrado.';
+      td.colSpan = 7;
+      td.textContent = currentStatus === 'expired'
+        ? 'Nenhum link expirado.'
+        : 'Nenhum email encontrado.';
       tr.append(td);
       rows.append(tr);
     }
     visible.forEach(item => {
       const tr = document.createElement('tr');
-      [item.email, new Date(item.created_at * 1000).toLocaleString('pt-BR'),
+
+      const nameCell = document.createElement('td');
+      nameCell.textContent = item.client_name || '—';
+      tr.append(nameCell);
+
+      const emailCell = document.createElement('td');
+      emailCell.textContent = item.email;
+      tr.append(emailCell);
+
+      // Situação: vencido, dias restantes ou sem prazo.
+      const statusCell = document.createElement('td');
+      if (item.expired) {
+        statusCell.textContent = '⏰ Expirado' + (item.expires_label ? ' em ' + item.expires_label : '');
+        statusCell.style.color = '#f87171';
+      } else if (item.expires_at) {
+        const dias = item.days_left;
+        statusCell.textContent = '✅ ' + (dias === 1 ? '1 dia restante' : dias + ' dias restantes')
+          + (item.expires_label ? ' · até ' + item.expires_label : '');
+        statusCell.style.color = dias !== null && dias <= 3 ? '#fbbf24' : '#4ade80';
+      } else {
+        statusCell.textContent = '♾ Sem prazo';
+        statusCell.style.color = '#9ca3af';
+      }
+      tr.append(statusCell);
+
+      [new Date(item.created_at * 1000).toLocaleString('pt-BR'),
        new Date(item.updated_at * 1000).toLocaleString('pt-BR'),
        item.manager || identity.username].forEach(text => {
         const td = document.createElement('td');
@@ -171,6 +248,44 @@
           message('Link redefinido. Envie o novo link ao cliente.');
         } catch (error) { message(error.message); } finally { reset.disabled = false; }
       };
+
+      // Renovar: devolve validade a um link expirado (ou muda o prazo), sem trocar o token.
+      const renew = document.createElement('button');
+      renew.type = 'button';
+      renew.className = 'nfl-secondary';
+      renew.textContent = item.expired ? 'Renovar prazo' : 'Mudar prazo';
+      renew.onclick = async () => {
+        const answer = prompt('Nova validade em dias (1 a 30) para ' + item.email + ':', '30');
+        if (answer === null) return;
+        const days = parseInt(answer, 10);
+        if (!Number.isInteger(days) || days < 1 || days > 30) {
+          message('Informe um número de 1 a 30 dias.');
+          return;
+        }
+        renew.disabled = true;
+        try {
+          const data = await api('/update', { email: item.email, days: days });
+          message('Prazo atualizado: ' + days + (days === 1 ? ' dia' : ' dias') + '. O link do cliente continua o mesmo.');
+          await load();
+        } catch (error) { message(error.message); } finally { renew.disabled = false; }
+      };
+
+      // Editar nome do cliente.
+      const rename = document.createElement('button');
+      rename.type = 'button';
+      rename.className = 'nfl-secondary';
+      rename.textContent = 'Editar nome';
+      rename.onclick = async () => {
+        const answer = prompt('Nome do cliente para ' + item.email + ':', item.client_name || '');
+        if (answer === null) return;
+        rename.disabled = true;
+        try {
+          await api('/update', { email: item.email, client_name: answer.trim() });
+          message('Nome do cliente atualizado.');
+          await load();
+        } catch (error) { message(error.message); } finally { rename.disabled = false; }
+      };
+
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'nfl-danger';
@@ -189,7 +304,7 @@
           remove.disabled = false; reset.disabled = false; copyButton.disabled = false;
         }
       };
-      actions.append(copyButton, reset, remove);
+      actions.append(copyButton, renew, rename, reset, remove);
       tr.append(actions);
       rows.append(tr);
     });
@@ -199,6 +314,14 @@
     const data = await api();
     items = data.items;
     render();
+  }
+
+  async function switchStatus(status) {
+    currentStatus = status;
+    paintStatus();
+    el('nfl-search').value = '';
+    message('Carregando links ' + (status === 'expired' ? 'expirados' : 'ativos') + '…');
+    try { await load(); message(''); } catch (error) { items = []; render(); message(error.message); }
   }
 
   async function switchService(service) {
@@ -223,19 +346,28 @@
     const button = event.currentTarget.querySelector('button');
     button.disabled = true;
     const serviceName = byKey[currentService].name;
+    const daysValue = el('nfl-days').value;
+    const clientName = el('nfl-client-name').value.trim();
+    const payload = { emails: el('nfl-add-email').value };
+    if (daysValue) payload.days = parseInt(daysValue, 10);
+    if (clientName) payload.client_name = clientName;
     try {
-      const data = await api('', { emails: el('nfl-add-email').value });
+      const data = await api('', payload);
       showLinks(data.items);
       el('nfl-add-email').value = '';
+      el('nfl-client-name').value = '';
+      el('nfl-days').value = '';
       await load();
       const notes = [data.created + ' link(s) ' + serviceName + ' novo(s)', data.existing + ' já cadastrado(s) mantido(s)'];
       if (data.duplicates) notes.push(data.duplicates + ' repetido(s) ignorado(s)');
       if (data.invalid_emails.length) notes.push('Inválidos não adicionados: ' + data.invalid_emails.join(', '));
       if (data.conflict_emails && data.conflict_emails.length) notes.push('Já pertencem a outro acesso e não foram adicionados: ' + data.conflict_emails.join(', '));
+      if (daysValue) notes.push('validade de ' + daysValue + (daysValue === '1' ? ' dia' : ' dias'));
       message(notes.join(' · ') + '. Copie os links e envie cada um ao respectivo cliente.');
     } catch (error) { message(error.message); } finally { button.disabled = false; }
   });
 
   paintTabs();
+  paintStatus();
   try { await load(); } catch (error) { message(error.message); }
 })();
