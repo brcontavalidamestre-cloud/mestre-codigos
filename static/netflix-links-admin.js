@@ -36,7 +36,7 @@
 
   const css = document.createElement('link');
   css.rel = 'stylesheet';
-  css.href = '/static/netflix-links.css?v=12';
+  css.href = '/static/netflix-links.css?v=13';
   document.head.append(css);
 
   const section = document.createElement('section');
@@ -415,15 +415,14 @@
       const unblock = document.createElement('button');
       unblock.type = 'button';
       unblock.className = 'nfl-secondary';
-      unblock.textContent = item.restorable ? 'Desbloquear e restaurar link' : 'Desbloquear';
+      unblock.textContent = 'Desbloquear';
       unblock.onclick = async () => {
-        const question = item.restorable
-          ? 'Desbloquear ' + item.email + ' e devolver o link anterior ao cliente?'
-          : 'Desbloquear ' + item.email + '?';
-        if (!confirm(question)) return;
+        if (!confirm('Desbloquear ' + item.email + '?\n\nO email volta a poder ser vinculado, '
+                     + 'mas o link antigo NÃO volta. O cliente só terá acesso de novo quando '
+                     + 'você vincular o email outra vez (gerando um link novo).')) return;
         unblock.disabled = true;
         try {
-          const data = await blockedApi('/delete', { emails: [item.email], restore: true });
+          const data = await blockedApi('/delete', { emails: [item.email] });
           await loadBlocked();
           message(data.message || 'Email desbloqueado.');
         } catch (error) { message(error.message); } finally { unblock.disabled = false; }
@@ -571,15 +570,15 @@
       const answer = prompt(
         'Apagar TODOS os ' + blockedItems.length + ' email(s) da lista de bloqueio?\n\n' +
         'Digite APAGAR para confirmar.\n\n' +
-        'Os links que foram removidos dos clientes voltam para os painéis na hora.');
+        'Os links removidos NÃO voltam. Depois de apagar, cada cliente só terá acesso de novo '
+        + 'quando você vincular o email outra vez (link novo).');
       if (answer === null) return;
       if (answer.trim().toUpperCase() !== 'APAGAR') { message('Cancelado — nada foi apagado.'); return; }
       blockedClear.disabled = true;
       try {
-        const data = await blockedApi('/clear', { restore: true });
+        const data = await blockedApi('/clear', {});
         await loadBlocked();
-        message((data.message || 'Lista de bloqueio apagada.') +
-                ' Links no total: ' + (data.total_links ?? '—') + '.');
+        message(data.message || 'Lista de bloqueio apagada.');
       } catch (error) { message(error.message); } finally { blockedClear.disabled = false; }
     };
   }

@@ -172,24 +172,33 @@ def main():
         r = c.post('/api/admin/blocked-emails', json={'emails': 'sem-arroba'})
         check('400 para email inválido', r.status_code == 400, r.status_code)
 
-        print('\n[8] Desbloquear restaurando o link anterior')
+        print('\n[8] Desbloquear NÃO devolve o link antigo')
         r = c.post('/api/admin/blocked-emails/delete',
-                   json={'emails': ['vitima1@cliente.com'], 'restore': True})
+                   json={'emails': ['vitima1@cliente.com']})
         body = r.get_json()
         check('desbloqueio 200', r.status_code == 200, body)
         check('removido da lista', body['removed'] == ['vitima1@cliente.com'], body['removed'])
-        check('2 links restaurados', len(body['restored']) == 2, body['restored'])
+        check('não informa links restaurados', 'restored' not in body, body)
+        check('mensagem avisa que o link não volta',
+              'novo' in (body.get('message') or '').lower(), body.get('message'))
         conn = sqlite3.connect(db_file)
         cnt = conn.execute("SELECT COUNT(*) FROM links WHERE email='vitima1@cliente.com'").fetchone()[0]
-        check('linhas de volta no banco', cnt == 2, cnt)
-        owner = conn.execute("SELECT owner FROM links WHERE email='vitima1@cliente.com' AND service='netflix'").fetchone()
-        check('dono original preservado', owner == ('mgr1',), owner)
+        check('link NÃO voltou para o painel', cnt == 0, cnt)
         conn.close()
 
         login_manager(c, 'mgr1')
         r = c.get('/api/admin/netflix-links?service=netflix')
         emails = [i['email'] for i in r.get_json()['items']]
-        check('painel do mgr1 volta a mostrar o email', 'vitima1@cliente.com' in emails, emails)
+        check('painel do mgr1 continua sem o email', 'vitima1@cliente.com' not in emails, emails)
+
+        print('\n[8.1] Desbloqueado, o email pode ser vinculado de novo (link novo)')
+        r = c.post('/api/admin/netflix-links', json={'email': 'vitima1@cliente.com', 'service': 'netflix',
+                                                     'client_name': 'Vítima 1'})
+        check('gera link novo após desbloquear', r.status_code == 201, r.get_json())
+        conn = sqlite3.connect(db_file)
+        cnt = conn.execute("SELECT COUNT(*) FROM links WHERE email='vitima1@cliente.com'").fetchone()[0]
+        conn.close()
+        check('agora tem 1 link', cnt == 1, cnt)
 
         print('\n[9] Depois de desbloqueado, o vínculo volta a ser aceito')
         login_manager(c, 'mgr2')
@@ -314,27 +323,32 @@ def main():
         r = c.post('/api/admin/blocked-emails/clear', json={})
         check('403 para sub-admin no /clear', r.status_code == 403, r.status_code)
 
-        print('\n[17.2] Limpar a lista devolve os links')
+        print('\n[17.2] Limpar a lista NÃO devolve os links')
         login_principal(c)
-        r = c.post('/api/admin/blocked-emails/clear', json={'restore': True})
+        r = c.post('/api/admin/blocked-emails/clear', json={})
         body = r.get_json()
         check('/clear responde 200', r.status_code == 200, body)
         check('apagou todos os itens', body['removed'] == total_antes, (body, total_antes))
         check('lista ficou vazia', c.get('/api/admin/blocked-emails').get_json()['items'] == [],
               c.get('/api/admin/blocked-emails').get_json())
+        check('mensagem avisa que os links não voltam',
+              'não foram devolvidos' in (body.get('message') or ''), body.get('message'))
         conn = sqlite3.connect(db_file)
         voltou = conn.execute(
-            "SELECT service FROM links WHERE email IN ('limpar1@cliente.com','limpar2@cliente.com') "
-            "ORDER BY email").fetchall()
+            "SELECT service FROM links WHERE email IN ('limpar1@cliente.com','limpar2@cliente.com')"
+        ).fetchall()
         conn.close()
-        check('links devolvidos aos painéis', voltou == [('netflix',), ('disney',)], voltou)
+        check('nenhum link foi devolvido', voltou == [], voltou)
 
         login_manager(c, 'mgr1')
         r = c.get('/api/admin/netflix-links?service=netflix')
         emails = [i['email'] for i in r.get_json()['items']]
-        check('limpar1 volta ao painel do mgr1', 'limpar1@cliente.com' in emails, emails)
+        check('limpar1 continua fora do painel do mgr1', 'limpar1@cliente.com' not in emails, emails)
 
-        print('\n[17.3] Depois de limpar, tudo pode ser bloqueado de novo')
+        print('\n[17.3] Depois de limpar, o email pode ser vinculado de novo')
+        r = c.post('/api/admin/netflix-links', json={'email': 'limpar1@cliente.com', 'service': 'netflix',
+                                                     'client_name': 'Limpar 1'})
+        check('gera link novo depois de limpar', r.status_code == 201, r.get_json())
         login_principal(c)
         r = c.post('/api/admin/blocked-emails',
                    json={'emails': 'limpar1@cliente.com', 'services': ['disney']})
