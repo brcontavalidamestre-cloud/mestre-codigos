@@ -6,6 +6,7 @@ link and a Disney+ link at the same time, with independent tokens.
 """
 import hashlib
 import html
+import json
 import os
 import quopri
 import re
@@ -165,6 +166,18 @@ def register_links(app, data_dir, search, search_alls=None):
         if 'expires_at' not in columns:
             conn.execute('ALTER TABLE links ADD COLUMN expires_at INTEGER NOT NULL DEFAULT 0')
 
+    def ensure_blocked_columns(conn):
+        """Migração não destrutiva da tabela de emails bloqueados."""
+        columns = {row[1] for row in conn.execute('PRAGMA table_info(blocked_emails)')}
+        if 'previous_owner' not in columns:
+            conn.execute("ALTER TABLE blocked_emails ADD COLUMN previous_owner TEXT NOT NULL DEFAULT ''")
+        if 'previous_client_name' not in columns:
+            conn.execute("ALTER TABLE blocked_emails ADD COLUMN previous_client_name TEXT NOT NULL DEFAULT ''")
+        if 'previous_services' not in columns:
+            conn.execute("ALTER TABLE blocked_emails ADD COLUMN previous_services TEXT NOT NULL DEFAULT ''")
+        if 'removed_links' not in columns:
+            conn.execute("ALTER TABLE blocked_emails ADD COLUMN removed_links TEXT NOT NULL DEFAULT ''")
+
     def rebuild_links_table(conn, columns):
         # Keep a byte copy of the live database right before touching the table.
         if os.path.isfile(db_path):
@@ -215,6 +228,16 @@ def register_links(app, data_dir, search, search_alls=None):
                             conn.execute('CREATE INDEX IF NOT EXISTS links_service_idx ON links(service)')
                             conn.execute('''CREATE TABLE IF NOT EXISTS netflix_login_attempts (
                                 key TEXT PRIMARY KEY, attempts INTEGER NOT NULL, expires INTEGER NOT NULL)''')
+                            # Lista de emails bloqueados (somente o admin principal gerencia).
+                            # Criada sem tocar em nenhuma tabela existente.
+                            conn.execute('''CREATE TABLE IF NOT EXISTS blocked_emails (
+                                email TEXT PRIMARY KEY, added_at INTEGER NOT NULL,
+                                added_by TEXT NOT NULL DEFAULT '',
+                                previous_owner TEXT NOT NULL DEFAULT '',
+                                previous_client_name TEXT NOT NULL DEFAULT '',
+                                previous_services TEXT NOT NULL DEFAULT '',
+                                removed_links TEXT NOT NULL DEFAULT '')''')
+                            ensure_blocked_columns(conn)
                         os.chmod(db_path, 0o600)
                         schema_ready = True
             with conn:
@@ -322,6 +345,43 @@ def register_links(app, data_dir, search, search_alls=None):
             return None
         return days
 
+    def parse_emails(raw, limit=200):
+        """Normaliza uma lista de emails (texto ou array) e devolve (válidos, inválidos)."""
+        if isinstance(raw, list):
+            raw = '\n'.join(str(value) for value in raw)
+        if not isinstance(raw, str) or len(raw) > 60000:
+            return [], []
+        candidates = [s.strip().lower() for s in re.split(r'[\s,;]+', raw) if s.strip()]
+        unique = list(dict.fromkeys(candidates))[:limit]
+        invalid = [s for s in unique if len(s) > 254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', s)]
+        return [s for s in unique if s not in invalid], invalid
+
+    def blocked_payload(row):
+        keys = row.keys()
+
+        def field(name):
+            return row[name] if name in keys else ''
+
+        try:
+            archive = json.loads(field('removed_links') or '[]')
+        except (TypeError, ValueError):
+            archive = []
+        if not isinstance(archive, list):
+            archive = []
+        services = [s for s in str(field('previous_services') or '').split(',') if s]
+        added_at = int(row['added_at'] or 0)
+        return {
+            'email': row['email'],
+            'added_at': added_at,
+            'added_at_label': time.strftime('%d/%m/%Y %H:%M', time.localtime(added_at)) if added_at else '',
+            'added_by': field('added_by') or 'admin',
+            'previous_client_name': field('previous_client_name') or '',
+            'previous_owner': field('previous_owner') or '',
+            'previous_services': [SERVICES[s]['name'] for s in services if s in SERVICES],
+            'removed_count': len(archive),
+            'restorable': bool(archive),
+        }
+
     def authorized_row(conn, service):
         if not host_allowed():
             abort(404)
@@ -363,6 +423,13 @@ def register_links(app, data_dir, search, search_alls=None):
                         'text-decoration:none;font-size:1.15rem;font-weight:800;' + cfg['entry_style'] + '">'
                         + cfg['entry'] + '</a>'
                     )
+                bars += (
+                    '<a id="nfl-nav-link-blocked" href="/admin/netflix-links?tab=blocked" '
+                    'style="display:block;margin:16px 0;padding:22px;border-radius:16px;'
+                    'text-decoration:none;font-size:1.15rem;font-weight:800;'
+                    'border:2px solid #f87171;color:#ffd9d9;background:#2b1414;">'
+                    '🚫 Emails bloqueados — não vincular a nenhum cliente</a>'
+                )
                 page = page.replace('<div class="main">', '<div class="main">' + bars, 1)
                 response.set_data(page)
         return response
@@ -536,12 +603,21 @@ def register_links(app, data_dir, search, search_alls=None):
         valid = [s for s in unique if s not in invalid]
         if not valid:
             return jsonify(success=False, message='Informe ao menos um email válido.', invalid_emails=invalid), 400
-        generated, existing, conflicts = [], 0, []
+        generated, existing, conflicts, blocked = [], 0, [], []
         with db() as conn:
             conn.execute('BEGIN IMMEDIATE')
             now = int(time.time())
             expires_at = now + days * 86400 if days else 0
+            # Lista de bloqueio do administrador principal: nenhum cliente
+            # (nem o principal) consegue vincular um email que esteja nela.
+            blocked_set = blocked_emails_set(conn, valid)
+            if blocked_set and not batch:
+                return jsonify(success=False,
+                               message='Este email está na lista de emails bloqueados e não pode ser vinculado a nenhum cliente.'), 409
             for email in valid:
+                if email in blocked_set:
+                    blocked.append(email)
+                    continue
                 row = conn.execute('SELECT * FROM links WHERE email=? AND service=?', (email, service)).fetchone()
                 if row:
                     if not owns(row):
@@ -579,7 +655,7 @@ def register_links(app, data_dir, search, search_alls=None):
         return jsonify(success=True, service=service, service_name=cfg['name'], items=generated,
                        created=len(generated) - existing, existing=existing,
                        duplicates=len(candidates) - len(unique), invalid_emails=invalid,
-                       conflict_emails=conflicts), 200
+                       conflict_emails=conflicts, blocked_emails=blocked), 200
 
     @bp.post('/api/admin/netflix-links/update')
     @manager_only
@@ -649,6 +725,119 @@ def register_links(app, data_dir, search, search_alls=None):
                 return jsonify(success=False, message='Email não cadastrado.'), 404
             row = conn.execute('SELECT * FROM links WHERE email=? AND service=?', (email, service)).fetchone()
         return jsonify(success=True, item=row_payload(row))
+
+    def blocked_emails_set(conn, emails):
+        """Devolve o subconjunto de ``emails`` que está na lista de bloqueio."""
+        emails = [e for e in emails if e]
+        if not emails:
+            return set()
+        found = set()
+        for start in range(0, len(emails), 400):
+            chunk = emails[start:start + 400]
+            marks = ','.join('?' * len(chunk))
+            for row in conn.execute('SELECT email FROM blocked_emails WHERE email IN (' + marks + ')', chunk):
+                found.add(row['email'])
+        return found
+
+    @bp.route('/api/admin/blocked-emails', methods=['GET', 'POST'])
+    @admin_only
+    def principal_blocked_emails():
+        if request.method == 'GET':
+            with db() as conn:
+                rows = conn.execute('SELECT * FROM blocked_emails ORDER BY email').fetchall()
+            return jsonify(success=True, items=[blocked_payload(r) for r in rows])
+
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify(success=False, message='Informe a lista de emails.'), 400
+        valid, invalid = parse_emails(data.get('emails') if 'emails' in data else data.get('email', ''))
+        if not valid:
+            return jsonify(success=False, message='Informe ao menos um email válido.', invalid_emails=invalid), 400
+        added, already, unlinked = [], [], []
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            now = int(time.time())
+            for email in valid:
+                if conn.execute('SELECT 1 FROM blocked_emails WHERE email=?', (email,)).fetchone():
+                    already.append(email)
+                    continue
+                links = conn.execute('SELECT * FROM links WHERE email=?', (email,)).fetchall()
+                archive = [{'service': r['service'], 'token': r['token'], 'created_at': r['created_at'],
+                            'updated_at': r['updated_at'], 'owner': r['owner'],
+                            'client_name': r['client_name'], 'expires_at': r['expires_at'],
+                            'last_query': r['last_query']} for r in links]
+                first = links[0] if links else None
+                conn.execute(
+                    'INSERT INTO blocked_emails(email,added_at,added_by,previous_owner,previous_client_name,'
+                    'previous_services,removed_links) VALUES(?,?,?,?,?,?,?)',
+                    (email, now, 'admin',
+                     (first['owner'] if first else ''),
+                     (first['client_name'] if first else ''),
+                     ','.join(sorted({r['service'] for r in links})),
+                     json.dumps(archive, ensure_ascii=False)))
+                if links:
+                    # Desvincula o cliente: o link deixa de funcionar imediatamente.
+                    # A cópia fica guardada na lista de bloqueio e pode ser restaurada.
+                    conn.execute('DELETE FROM links WHERE email=?', (email,))
+                    unlinked.append({'email': email,
+                                     'services': [SERVICES[r['service']]['name'] for r in links
+                                                  if r['service'] in SERVICES],
+                                     'client_name': first['client_name'] or ''})
+                added.append(email)
+        return jsonify(success=True, added=added, already=already, unlinked=unlinked, invalid_emails=invalid,
+                       message='Emails adicionados à lista de bloqueio.'), 200
+
+    @bp.post('/api/admin/blocked-emails/delete')
+    @admin_only
+    def principal_unblock_emails():
+        """Tira emails da lista de bloqueio e devolve os links que foram arquivados."""
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify(success=False, message='Informe os emails.'), 400
+        restore = bool(data.get('restore', True))
+        raw = data.get('emails') if 'emails' in data else data.get('email', '')
+        if isinstance(raw, list):
+            raw = '\n'.join(str(value) for value in raw)
+        emails = [s.strip().lower() for s in re.split(r'[\s,;]+', str(raw or '')) if s.strip()]
+        emails = list(dict.fromkeys(emails))[:200]
+        if not emails:
+            return jsonify(success=False, message='Informe os emails.'), 400
+        removed, restored = [], []
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            for email in emails:
+                row = conn.execute('SELECT * FROM blocked_emails WHERE email=?', (email,)).fetchone()
+                if not row:
+                    continue
+                conn.execute('DELETE FROM blocked_emails WHERE email=?', (email,))
+                removed.append(email)
+                if not restore:
+                    continue
+                try:
+                    archive = json.loads(row['removed_links'] or '[]')
+                except (TypeError, ValueError):
+                    archive = []
+                for item in archive if isinstance(archive, list) else []:
+                    service = normalize_service(item.get('service'))
+                    token = str(item.get('token') or '')
+                    if not re.fullmatch(r'[A-Za-z0-9_-]{43}', token):
+                        continue
+                    if conn.execute('SELECT 1 FROM links WHERE email=? AND service=?',
+                                    (email, service)).fetchone():
+                        continue
+                    if conn.execute('SELECT 1 FROM links WHERE digest=?', (digest(token),)).fetchone():
+                        continue
+                    conn.execute(
+                        'INSERT INTO links(email,service,token,digest,created_at,updated_at,last_query,'
+                        'owner,client_name,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                        (email, service, token, digest(token), int(item.get('created_at') or 0),
+                         int(item.get('updated_at') or 0), float(item.get('last_query') or 0),
+                         str(item.get('owner') or ''), str(item.get('client_name') or ''),
+                         int(item.get('expires_at') or 0)))
+                    restored.append({'email': email, 'service': service,
+                                     'service_name': SERVICES[service]['name']})
+        return jsonify(success=True, removed=removed, restored=restored,
+                       message='Emails liberados.' + (' Links anteriores restaurados.' if restored else ''))
 
     @bp.post('/api/admin/netflix-links/delete')
     @manager_only

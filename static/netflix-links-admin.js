@@ -9,15 +9,24 @@
     { key: 'netflix', name: 'Netflix', icon: '🔗', color: '#e24b68', hint: 'somente para códigos Netflix' },
     { key: 'disney', name: 'Disney+', icon: '🏰', color: '#3b8ff0', hint: 'somente para códigos Disney+' }
   ];
-  const byKey = Object.fromEntries(SERVICES.map(item => [item.key, item]));
-  let currentService = new URLSearchParams(location.search).get('service');
-  if (!byKey[currentService]) currentService = 'netflix';
+  let byKey = {};
+  let currentService = 'netflix';
 
   let identity;
   try {
     identity = await (await fetch('/api/netflix-admin/me', { cache: 'no-store' })).json();
     if (!identity.success) { location.replace('/netflix-admin/login'); return; }
   } catch { return; }
+
+  // A aba de emails bloqueados existe apenas no acesso do administrador principal.
+  if (identity.principal) {
+    SERVICES.push({ key: 'blocked', name: 'Emails bloqueados', icon: '🚫', color: '#f87171', hint: '' });
+  }
+  byKey = Object.fromEntries(SERVICES.map(item => [item.key, item]));
+  const initialParams = new URLSearchParams(location.search);
+  currentService = initialParams.get('service');
+  if (initialParams.get('tab') === 'blocked' && identity.principal) currentService = 'blocked';
+  if (!byKey[currentService]) currentService = 'netflix';
 
   const back = document.getElementById('nfl-back-link');
   if (back && !identity.principal) {
@@ -27,7 +36,7 @@
 
   const css = document.createElement('link');
   css.rel = 'stylesheet';
-  css.href = '/static/netflix-links.css?v=7';
+  css.href = '/static/netflix-links.css?v=10';
   document.head.append(css);
 
   const section = document.createElement('section');
@@ -36,6 +45,7 @@
     <h2>🔗 Links de Acesso</h2>
     <p>Um link exclusivo por email e por serviço. Apenas o administrador pode redefinir os links. Compartilhe cada endereço somente com o respectivo cliente.</p>
     <div class="nfl-tabs" role="tablist" aria-label="Escolha o serviço"></div>
+    <div id="nfl-links-wrap">
     <form id="nfl-create">
       <label for="nfl-add-email" id="nfl-add-label">Adicionar vários emails de uma vez</label>
       <textarea id="nfl-add-email" rows="6" maxlength="60000" required placeholder="cliente1@exemplo.com&#10;cliente2@exemplo.com&#10;cliente3@exemplo.com" aria-label="Emails dos clientes"></textarea>
@@ -53,7 +63,6 @@
     <label for="nfl-search">Pesquisar email</label>
     <input id="nfl-search" type="search" placeholder="Digite parte do email…">
     <div class="nfl-tabs nfl-status-tabs" role="tablist" aria-label="Situação dos links"></div>
-    <div id="nfl-admin-status" role="status" aria-live="polite"></div>
     <div id="nfl-generated" hidden>
       <label for="nfl-generated-url">Emails e links gerados</label>
       <textarea id="nfl-generated-url" rows="8" readonly></textarea>
@@ -65,7 +74,26 @@
         <tbody id="nfl-rows"></tbody>
       </table>
     </div>
-    <button id="nfl-refresh" type="button" class="nfl-secondary">Atualizar lista</button>`;
+    <button id="nfl-refresh" type="button" class="nfl-secondary">Atualizar lista</button>
+    </div>
+    <div id="nfl-admin-status" role="status" aria-live="polite"></div>
+    <div id="nfl-blocked-wrap" hidden>
+      <h3>🚫 Emails bloqueados</h3>
+      <p>Estes emails não podem ser vinculados a nenhum cliente, em nenhum acesso. Ao adicionar um email aqui, o cliente que já estava vinculado é desvinculado na hora e o link dele para de funcionar.</p>
+      <form id="nfl-blocked-form">
+        <label for="nfl-blocked-emails" style="width:100%">Adicionar emails à lista de bloqueio</label>
+        <textarea id="nfl-blocked-emails" rows="6" maxlength="60000" required placeholder="bloqueado1@exemplo.com&#10;bloqueado2@exemplo.com" aria-label="Emails a bloquear"></textarea>
+        <small style="display:block;width:100%;margin:8px 0;line-height:1.5">Até 200 emails por vez. Use um por linha ou separe por vírgula ou ponto e vírgula.</small>
+        <button type="submit" id="nfl-blocked-button">Bloquear emails</button>
+      </form>
+      <div class="nfl-scroll">
+        <table>
+          <thead><tr><th>Email bloqueado</th><th>Bloqueado em</th><th>Cliente desvinculado</th><th>Serviços removidos</th><th>Ações</th></tr></thead>
+          <tbody id="nfl-blocked-rows"></tbody>
+        </table>
+      </div>
+      <button id="nfl-blocked-refresh" type="button" class="nfl-secondary">Atualizar lista de bloqueados</button>
+    </div>`;
 
   const main = document.querySelector('.main');
   if (!main) return;
@@ -139,6 +167,11 @@
       button.style.borderColor = active ? cfg.color : '';
       button.style.color = active ? cfg.color : '';
     });
+    const blocked = currentService === 'blocked';
+    el('nfl-links-wrap').hidden = blocked;
+    const blockedWrap = el('nfl-blocked-wrap');
+    if (blockedWrap) blockedWrap.hidden = !blocked;
+    if (blocked) return;
     const cfg = byKey[currentService];
     el('nfl-create-button').textContent = 'Gerar links ' + cfg.name + ' para os emails';
     el('nfl-add-help').textContent = 'Até 200 emails por vez. Use um por linha ou separe por vírgula ou ponto e vírgula. Emails já cadastrados mantêm seu link atual. Os links gerados aqui são ' + cfg.hint + '.';
@@ -316,6 +349,83 @@
     render();
   }
 
+  // ---------- Emails bloqueados (somente administrador principal) ----------
+  let blockedItems = [];
+
+  async function blockedApi(path = '', body) {
+    const response = await fetch('/api/admin/blocked-emails' + path, {
+      method: body ? 'POST' : 'GET', cache: 'no-store',
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined
+    });
+    const data = await response.json();
+    if (!response.ok || !data.success) throw new Error(data.message || 'Não foi possível concluir.');
+    return data;
+  }
+
+  function renderBlocked() {
+    const rows = el('nfl-blocked-rows');
+    if (!rows) return;
+    rows.replaceChildren();
+    if (!blockedItems.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.textContent = 'Nenhum email bloqueado.';
+      tr.append(td);
+      rows.append(tr);
+      return;
+    }
+    blockedItems.forEach(item => {
+      const tr = document.createElement('tr');
+
+      const emailCell = document.createElement('td');
+      emailCell.textContent = item.email;
+      tr.append(emailCell);
+
+      const dateCell = document.createElement('td');
+      dateCell.textContent = item.added_at_label || '—';
+      tr.append(dateCell);
+
+      const clientCell = document.createElement('td');
+      clientCell.textContent = item.previous_client_name || '—';
+      tr.append(clientCell);
+
+      const servicesCell = document.createElement('td');
+      servicesCell.textContent = (item.previous_services || []).length
+        ? item.previous_services.join(', ')
+        : '—';
+      tr.append(servicesCell);
+
+      const actions = document.createElement('td');
+      const unblock = document.createElement('button');
+      unblock.type = 'button';
+      unblock.className = 'nfl-secondary';
+      unblock.textContent = item.restorable ? 'Desbloquear e restaurar link' : 'Desbloquear';
+      unblock.onclick = async () => {
+        const question = item.restorable
+          ? 'Desbloquear ' + item.email + ' e devolver o link anterior ao cliente?'
+          : 'Desbloquear ' + item.email + '?';
+        if (!confirm(question)) return;
+        unblock.disabled = true;
+        try {
+          const data = await blockedApi('/delete', { emails: [item.email], restore: true });
+          await loadBlocked();
+          message(data.message || 'Email desbloqueado.');
+        } catch (error) { message(error.message); } finally { unblock.disabled = false; }
+      };
+      actions.append(unblock);
+      tr.append(actions);
+      rows.append(tr);
+    });
+  }
+
+  async function loadBlocked() {
+    const data = await blockedApi();
+    blockedItems = data.items || [];
+    renderBlocked();
+  }
+
   async function switchStatus(status) {
     currentStatus = status;
     paintStatus();
@@ -327,11 +437,22 @@
   async function switchService(service) {
     currentService = service;
     const params = new URLSearchParams(location.search);
-    params.set('service', service);
+    if (service === 'blocked') {
+      params.delete('service');
+      params.set('tab', 'blocked');
+    } else {
+      params.delete('tab');
+      params.set('service', service);
+    }
     history.replaceState(null, '', location.pathname + '?' + params.toString());
     paintTabs();
     el('nfl-search').value = '';
     showLinks([]);
+    if (service === 'blocked') {
+      message('Carregando emails bloqueados…');
+      try { await loadBlocked(); message(''); } catch (error) { blockedItems = []; renderBlocked(); message(error.message); }
+      return;
+    }
     message('Carregando ' + byKey[service].name + '…');
     try { await load(); message(''); } catch (error) { items = []; render(); message(error.message); }
   }
@@ -367,7 +488,43 @@
     } catch (error) { message(error.message); } finally { button.disabled = false; }
   });
 
+  const blockedForm = el('nfl-blocked-form');
+  if (blockedForm) {
+    blockedForm.addEventListener('submit', async event => {
+      event.preventDefault();
+      const button = el('nfl-blocked-button');
+      const raw = el('nfl-blocked-emails').value.trim();
+      if (!raw) { message('Informe ao menos um email.'); return; }
+      if (!confirm('Bloquear estes emails? Se algum estiver vinculado a um cliente, o vínculo será removido agora e o link deixará de funcionar.')) return;
+      button.disabled = true;
+      try {
+        const data = await blockedApi('', { emails: raw });
+        el('nfl-blocked-emails').value = '';
+        await loadBlocked();
+        const notes = [];
+        if (data.added && data.added.length) notes.push(data.added.length + ' bloqueado(s)');
+        if (data.already && data.already.length) notes.push(data.already.length + ' já estava(m) na lista');
+        if (data.unlinked && data.unlinked.length) {
+          notes.push(data.unlinked.length + ' cliente(s) desvinculado(s): ' +
+            data.unlinked.map(u => u.email + (u.client_name ? ' (' + u.client_name + ')' : '')).join(', '));
+        }
+        if (data.invalid_emails && data.invalid_emails.length) notes.push('Inválidos: ' + data.invalid_emails.join(', '));
+        message(notes.length ? notes.join(' · ') + '.' : 'Nenhuma alteração.');
+      } catch (error) { message(error.message); } finally { button.disabled = false; }
+    });
+  }
+  const blockedRefresh = el('nfl-blocked-refresh');
+  if (blockedRefresh) {
+    blockedRefresh.onclick = async () => {
+      try { await loadBlocked(); message('Lista de bloqueados atualizada.'); } catch (error) { message(error.message); }
+    };
+  }
+
   paintTabs();
   paintStatus();
-  try { await load(); } catch (error) { message(error.message); }
+  if (currentService === 'blocked') {
+    try { await loadBlocked(); } catch (error) { blockedItems = []; renderBlocked(); message(error.message); }
+  } else {
+    try { await load(); } catch (error) { message(error.message); }
+  }
 })();

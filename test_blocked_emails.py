@@ -1,0 +1,221 @@
+"""Teste do recurso de emails bloqueados (H1..H4)."""
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from flask import Flask, session
+import netflix_links
+
+HOST = netflix_links.HOST
+BASE = 'https://' + HOST
+
+passed = failed = 0
+
+
+def check(label, cond, extra=''):
+    global passed, failed
+    if cond:
+        passed += 1
+        print('  PASS  ' + label)
+    else:
+        failed += 1
+        print('  FAIL  ' + label + ((' :: ' + str(extra)) if extra else ''))
+
+
+def build_app(data_dir):
+    app = Flask(__name__, static_folder='static')
+    app.secret_key = 'test-secret'
+    app.config['SERVER_NAME'] = HOST
+    app.config['PREFERRED_URL_SCHEME'] = 'https'
+    netflix_links.register_links(app, data_dir, lambda e, p: (None, None, None, None),
+                                 search_alls={})
+    return app
+
+
+def login_principal(client):
+    with client.session_transaction() as sess:
+        sess['logged_in'] = True
+        sess['role'] = 'admin'
+        sess['username'] = 'admin'
+
+
+def login_manager(client, admin_id, version=1):
+    with client.session_transaction() as sess:
+        sess.clear()
+        sess['netflix_admin_id'] = admin_id
+        sess['netflix_admin_version'] = version
+        sess['netflix_admin_expires'] = int(time.time()) + 3600
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix='nfl-block-')
+    data_dir = os.path.join(tmp, 'data')
+    os.makedirs(data_dir, exist_ok=True)
+
+    # ---- Banco legado: só links + netflix_admins, SEM blocked_emails ----
+    db_file = os.path.join(data_dir, 'netflix_links.sqlite3')
+    legacy = sqlite3.connect(db_file)
+    legacy.execute('''CREATE TABLE links (
+        email TEXT NOT NULL, service TEXT NOT NULL DEFAULT 'netflix',
+        token TEXT NOT NULL, digest TEXT NOT NULL UNIQUE,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+        last_query REAL NOT NULL DEFAULT 0, owner TEXT NOT NULL DEFAULT '',
+        client_name TEXT NOT NULL DEFAULT '', expires_at INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (email, service))''')
+    legacy.execute('''CREATE TABLE netflix_admins (
+        id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        name TEXT NOT NULL, password_hash TEXT NOT NULL,
+        created_at INTEGER NOT NULL, version INTEGER NOT NULL DEFAULT 1,
+        active INTEGER NOT NULL DEFAULT 1)''')
+    legacy.execute("INSERT INTO netflix_admins VALUES('mgr1','joao','João','x',1,1,1)")
+    legacy.execute("INSERT INTO netflix_admins VALUES('mgr2','maria','Maria','x',1,1,1)")
+    legacy.commit()
+
+    now = int(time.time())
+    row_legacy = [('antigo@cliente.com', 'netflix', 'T' * 43, 'digest-antigo', now, now, 0, 'mgr1', 'Cliente Antigo', 0)]
+    legacy.executemany('INSERT INTO links VALUES(?,?,?,?,?,?,?,?,?,?)', row_legacy)
+    legacy.commit()
+    legacy.close()
+
+    app = build_app(data_dir)
+
+    with app.test_client() as c:
+        print('\n[1] Migração não destrutiva (banco legado sem blocked_emails)')
+        login_principal(c)
+        r = c.get('/api/admin/blocked-emails')
+        check('GET /api/admin/blocked-emails responde 200', r.status_code == 200, r.status_code)
+        check('lista começa vazia', r.get_json().get('items') == [], r.get_json())
+
+        conn = sqlite3.connect(db_file)
+        tables = {t[0] for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        check('tabela blocked_emails criada', 'blocked_emails' in tables, tables)
+        kept = conn.execute("SELECT email FROM links").fetchall()
+        check('link legado preservado', kept == [('antigo@cliente.com',)], kept)
+        conn.close()
+
+        print('\n[2] Criar links para clientes de dois sub-admins + principal')
+        # principal cria link de sub-admin? não: cada gerente cria o seu.
+        login_manager(c, 'mgr1')
+        r = c.post('/api/admin/netflix-links', json={'email': 'vitima1@cliente.com', 'service': 'netflix',
+                                                    'client_name': 'Vítima 1'})
+        check('mgr1 cria link netflix', r.status_code == 201, r.get_json())
+        r = c.post('/api/admin/netflix-links', json={'email': 'vitima1@cliente.com', 'service': 'disney',
+                                                    'client_name': 'Vítima 1'})
+        check('mgr1 cria link disney do mesmo email', r.status_code == 201, r.get_json())
+        login_manager(c, 'mgr2')
+        r = c.post('/api/admin/netflix-links', json={'email': 'vitima2@cliente.com', 'service': 'netflix',
+                                                    'client_name': 'Vítima 2'})
+        check('mgr2 cria link netflix', r.status_code == 201, r.get_json())
+
+        login_manager(c, 'mgr1')
+        r = c.get('/api/admin/netflix-links?service=netflix')
+        emails = [i['email'] for i in r.get_json()['items']]
+        check('painel do mgr1 lista o email novo', 'vitima1@cliente.com' in emails, emails)
+
+        print('\n[3] Bloquear email já vinculado -> desvincula o cliente (H4/H1)')
+        login_principal(c)
+        r = c.post('/api/admin/blocked-emails',
+                   json={'emails': 'vitima1@cliente.com\nvitima2@cliente.com'})
+        body = r.get_json()
+        check('POST bloqueio 200', r.status_code == 200, body)
+        check('2 emails adicionados', sorted(body['added']) == ['vitima1@cliente.com', 'vitima2@cliente.com'],
+              body['added'])
+        check('2 clientes desvinculados', len(body['unlinked']) == 2, body['unlinked'])
+        v1 = [u for u in body['unlinked'] if u['email'] == 'vitima1@cliente.com'][0]
+        check('vitima1 tinha os 2 serviços', sorted(v1['services']) == ['Disney+', 'Netflix'], v1)
+        check('nome do cliente registrado', v1['client_name'] == 'Vítima 1', v1)
+
+        conn = sqlite3.connect(db_file)
+        left = conn.execute("SELECT email FROM links WHERE email LIKE 'vitima%'").fetchall()
+        check('linhas de link foram removidas', left == [], left)
+        check('link legado continua intacto',
+              conn.execute("SELECT COUNT(*) FROM links WHERE email='antigo@cliente.com'").fetchone()[0] == 1)
+        conn.close()
+
+        login_manager(c, 'mgr1')
+        r = c.get('/api/admin/netflix-links?service=netflix')
+        emails = [i['email'] for i in r.get_json()['items']]
+        check('painel do mgr1 perdeu o email bloqueado', 'vitima1@cliente.com' not in emails, emails)
+        check('link legado do mgr1 segue no painel', 'antigo@cliente.com' in emails, emails)
+
+        print('\n[4] Bloqueio impede novo vínculo (H3)')
+        r = c.post('/api/admin/netflix-links', json={'email': 'vitima1@cliente.com', 'service': 'netflix'})
+        check('individual recusado com 409', r.status_code == 409, r.status_code)
+        check('mensagem menciona lista de bloqueados',
+              'bloqueados' in (r.get_json().get('message') or ''), r.get_json())
+
+        login_manager(c, 'mgr2')
+        r = c.post('/api/admin/netflix-links', json={'service': 'netflix',
+                                                    'emails': 'vitima1@cliente.com\nnovo@cliente.com'})
+        body = r.get_json()
+        check('lote: só o email permitido entra', body['created'] == 1, body)
+        check('lote: bloqueado listado em blocked_emails',
+              body.get('blocked_emails') == ['vitima1@cliente.com'], body.get('blocked_emails'))
+
+        print('\n[5] Bloqueio global: principal também é barrado')
+        login_principal(c)
+        r = c.post('/api/admin/netflix-links', json={'email': 'vitima2@cliente.com', 'service': 'disney'})
+        check('principal recusado com 409', r.status_code == 409, r.status_code)
+
+        print('\n[6] Bloquear email que não existe / já bloqueado')
+        r = c.post('/api/admin/blocked-emails', json={'emails': 'vitima2@cliente.com\nfantasma@x.com'})
+        body = r.get_json()
+        check('vitima2 já estava', body['already'] == ['vitima2@cliente.com'], body['already'])
+        check('fantasma adicionado', body['added'] == ['fantasma@x.com'], body['added'])
+        check('fantasma sem desvínculo', body['unlinked'] == [], body['unlinked'])
+
+        print('\n[7] Email inválido recusado')
+        r = c.post('/api/admin/blocked-emails', json={'emails': 'sem-arroba'})
+        check('400 para email inválido', r.status_code == 400, r.status_code)
+
+        print('\n[8] Desbloquear restaurando o link anterior')
+        r = c.post('/api/admin/blocked-emails/delete',
+                   json={'emails': ['vitima1@cliente.com'], 'restore': True})
+        body = r.get_json()
+        check('desbloqueio 200', r.status_code == 200, body)
+        check('removido da lista', body['removed'] == ['vitima1@cliente.com'], body['removed'])
+        check('2 links restaurados', len(body['restored']) == 2, body['restored'])
+        conn = sqlite3.connect(db_file)
+        cnt = conn.execute("SELECT COUNT(*) FROM links WHERE email='vitima1@cliente.com'").fetchone()[0]
+        check('linhas de volta no banco', cnt == 2, cnt)
+        owner = conn.execute("SELECT owner FROM links WHERE email='vitima1@cliente.com' AND service='netflix'").fetchone()
+        check('dono original preservado', owner == ('mgr1',), owner)
+        conn.close()
+
+        login_manager(c, 'mgr1')
+        r = c.get('/api/admin/netflix-links?service=netflix')
+        emails = [i['email'] for i in r.get_json()['items']]
+        check('painel do mgr1 volta a mostrar o email', 'vitima1@cliente.com' in emails, emails)
+
+        print('\n[9] Depois de desbloqueado, o vínculo volta a ser aceito')
+        login_manager(c, 'mgr2')
+        r = c.post('/api/admin/netflix-links', json={'email': 'vitima1@cliente.com', 'service': 'netflix'})
+        check('409 por conflito de dono (não por bloqueio)', r.status_code == 409, r.status_code)
+        check('mensagem é de outro acesso',
+              'outro acesso' in (r.get_json().get('message') or ''), r.get_json())
+
+        print('\n[10] Sub-admin não acessa a lista (somente principal)')
+        r = c.get('/api/admin/blocked-emails')
+        check('403 para sub-admin', r.status_code == 403, r.status_code)
+        r = c.post('/api/admin/blocked-emails', json={'emails': 'x@y.com'})
+        check('403 no POST para sub-admin', r.status_code == 403, r.status_code)
+
+        print('\n[11] Token arquivado continua sendo restaurado com o mesmo link')
+        conn = sqlite3.connect(db_file)
+        tok = conn.execute("SELECT removed_links FROM blocked_emails WHERE email='vitima2@cliente.com'").fetchone()
+        conn.close()
+        archived = __import__('json').loads(tok[0]) if tok else None
+        check('arquivo do bloqueio guarda o token', bool(archived and archived[0].get('token')),
+              (archived or [])[:1])
+
+    print('\n================ RESUMO ================')
+    print('PASS: %d   FAIL: %d' % (passed, failed))
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
