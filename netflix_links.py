@@ -72,6 +72,10 @@ SERVICE_ORDER = ('netflix', 'disney')
 # Validade máxima de um link de acesso, em dias.
 MAX_LINK_DAYS = 30
 
+# Limite de emails por cliente no cadastro interno (não é vínculo de link,
+# então aceita listas bem maiores que os 200 do vínculo em lote).
+MAX_CLIENT_EMAILS = 2000
+
 # Backwards-compatible module level names (older imports still work).
 NETFLIX_PLATFORMS = SERVICES['netflix']['platforms']
 NETFLIX_FILTER_LABELS = SERVICES['netflix']['labels']
@@ -1059,18 +1063,29 @@ def register_links(app, data_dir, search, search_alls=None):
     # Cadastro de clientes: controle interno do admin principal.
     # Nada aqui altera links, tokens ou bloqueios — é só organização.
     # ------------------------------------------------------------------
-    def parse_client_emails(raw, default_service=DEFAULT_SERVICE):
-        """Aceita lista de dicts ou texto e devolve (itens, inválidos)."""
+    def parse_client_emails(raw, default_service=DEFAULT_SERVICE, limit=MAX_CLIENT_EMAILS):
+        """Aceita lista de dicts ou texto e devolve (itens, inválidos).
+
+        O cadastro de clientes é só controle interno, então aceita listas
+        bem maiores que o vínculo de links — o cliente pode ter centenas
+        de emails e nenhum deles pode ser descartado em silêncio.
+        """
         items, invalid = [], []
         if isinstance(raw, str):
-            emails, invalid = parse_emails(raw, limit=200)
+            candidates = [s.strip().lower() for s in re.split(r'[\s,;]+', raw) if s.strip()]
+            unique = list(dict.fromkeys(candidates))
+            if len(unique) > limit:
+                unique = unique[:limit]
+            invalid = [s for s in unique
+                       if len(s) > 254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', s)]
+            emails = [s for s in unique if s not in invalid]
             items = [{'email': e, 'service': normalize_service(default_service),
                       'started_at': '', 'due_at': ''} for e in emails]
             return items, invalid
         if not isinstance(raw, list):
             return [], []
         seen = set()
-        for entry in raw[:200]:
+        for entry in raw[:limit]:
             if isinstance(entry, str):
                 entry = {'email': entry}
             if not isinstance(entry, dict):

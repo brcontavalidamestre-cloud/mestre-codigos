@@ -511,7 +511,29 @@ def main():
         check('link sobrevive à remoção do cliente', sobra == [('troca-novo@cliente.com',)], sobra)
         check('emails do cliente removido saíram do cadastro', orfao == 0, orfao)
 
-        print('\n[18.11] Nenhuma tabela antiga foi perdida')
+        print('\n[18.11] Lista grande não é truncada em 200 (caso do cliente real)')
+        grande = '\n'.join('lote%d@cliente.com' % i for i in range(232))
+        r = c.post('/api/admin/clients', json={'name': 'Cliente Grande', 'service': 'netflix',
+                                               'emails': grande})
+        check('cliente com 232 emails é criado', r.status_code == 201, r.get_json())
+        body_grande = r.get_json()
+        check('nada foi truncado: 232 cadastrados', body_grande.get('added') == 232,
+              body_grande.get('added'))
+        check('email do fim da lista foi salvo',
+              any(e['email'] == 'lote231@cliente.com' for e in body_grande['item']['emails']),
+              len(body_grande['item']['emails']))
+        r = c.post('/api/admin/clients/emails/add', json={
+            'id': body_grande['item']['id'], 'service': 'disney',
+            'emails': [{'email': 'extra-lote@cliente.com', 'service': 'disney',
+                        'due_at': '2026-05-20'}]
+        })
+        check('adicionar mais emails a um cliente existente', r.status_code == 200, r.get_json())
+        check('total passou para 233', len(r.get_json()['item']['emails']) == 233,
+              len(r.get_json()['item']['emails']))
+        extra = [e for e in r.get_json()['item']['emails'] if e['email'] == 'extra-lote@cliente.com']
+        check('email adicionado com data', extra and extra[0]['due_at'] == '20/05/2026', extra)
+
+        print('\n[18.12] Nenhuma tabela antiga foi perdida')
         conn = sqlite3.connect(db_file)
         tables = {t[0] for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         conn.close()

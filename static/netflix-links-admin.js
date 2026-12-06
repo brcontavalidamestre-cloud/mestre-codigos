@@ -38,7 +38,7 @@
 
   const css = document.createElement('link');
   css.rel = 'stylesheet';
-  css.href = '/static/netflix-links.css?v=15';
+  css.href = '/static/netflix-links.css?v=16';
   document.head.append(css);
 
   const section = document.createElement('section');
@@ -116,6 +116,7 @@
         <label for="nfl-clients-search">Pesquisar cliente, email ou nome</label>
         <input id="nfl-clients-search" type="search" placeholder="Digite parte do nome ou do email…" autocomplete="off">
         <div id="nfl-clients-status" role="status" aria-live="polite"></div>
+        <div id="nfl-clients-summary" style="margin:8px 0 12px;color:#9ca3af;font-size:0.9rem"></div>
         <div class="nfl-scroll">
           <table>
             <thead><tr><th>Cliente</th><th>Emails</th><th>Serviços</th><th>Vencimento mais próximo</th><th>Ações</th></tr></thead>
@@ -174,8 +175,6 @@
           </table>
         </div>
       </div>
-
-      <div id="nfl-client-detail" hidden></div>
     </div>`;
 
   const main = document.querySelector('.main');
@@ -619,10 +618,6 @@
       const pane = el(panes[key]);
       if (pane) pane.hidden = key !== currentClientTab;
     });
-    if (currentClientTab !== 'list') {
-      const box = el('nfl-client-detail');
-      if (box) { box.hidden = true; box.replaceChildren(); }
-    }
   }
 
   async function switchClientTab(tab) {
@@ -659,6 +654,13 @@
     return best;
   }
 
+  // Clientes expandidos: os emails só aparecem quando o usuário clica.
+  const expandedClients = new Set();
+
+  function splitEmails(raw) {
+    return String(raw || '').split(/[\s,;]+/).map(s => s.trim()).filter(Boolean);
+  }
+
   function renderClients() {
     const rows = el('nfl-clients-rows');
     if (!rows) return;
@@ -669,6 +671,16 @@
           String(client.name || '').toLowerCase().includes(query) ||
           (client.emails || []).some(item => item.email.includes(query)))
       : clientItems;
+    const summary = el('nfl-clients-summary');
+    if (summary) {
+      const totalEmails = clientItems.reduce((acc, c) => acc + (c.emails || []).length, 0);
+      summary.textContent = clientItems.length
+        ? clientItems.length + (clientItems.length === 1 ? ' cliente · ' : ' clientes · ')
+          + totalEmails + (totalEmails === 1 ? ' email no total' : ' emails no total')
+          + (query ? ' · ' + visible.length + ' exibido(s)' : '')
+          + ' · clique em "▼" para ver os emails'
+        : '';
+    }
     rows.replaceChildren();
     if (!clientItems.length) {
       const tr = document.createElement('tr');
@@ -689,6 +701,8 @@
       return;
     }
     visible.forEach(client => {
+      const total = (client.emails || []).length;
+      const open = expandedClients.has(client.id);
       const tr = document.createElement('tr');
 
       const nameCell = document.createElement('td');
@@ -696,10 +710,23 @@
       nameCell.style.fontWeight = '700';
       tr.append(nameCell);
 
+      // Coluna de emails: só a contagem. A lista abre ao clicar.
       const emailsCell = document.createElement('td');
-      emailsCell.textContent = (client.emails || []).length
-        ? client.emails.map(item => item.email).join(', ')
-        : '—';
+      const toggle = document.createElement('button');
+      toggle.type = 'button';
+      toggle.className = 'nfl-secondary';
+      if (!total) {
+        toggle.textContent = '— nenhum';
+        toggle.disabled = true;
+      } else {
+        toggle.textContent = (open ? '▲ ' : '▼ ') + total + (total === 1 ? ' email' : ' emails');
+        toggle.title = open ? 'Recolher a lista de emails' : 'Ver os emails deste cliente';
+        toggle.onclick = () => {
+          if (open) expandedClients.delete(client.id); else expandedClients.add(client.id);
+          renderClients();
+        };
+      }
+      emailsCell.append(toggle);
       tr.append(emailsCell);
 
       const servicesCell = document.createElement('td');
@@ -723,7 +750,10 @@
       detail.type = 'button';
       detail.className = 'nfl-secondary';
       detail.textContent = 'Ver / editar';
-      detail.onclick = () => openClientDetail(client);
+      detail.onclick = () => {
+        if (open) expandedClients.delete(client.id); else expandedClients.add(client.id);
+        renderClients();
+      };
       const remove = document.createElement('button');
       remove.type = 'button';
       remove.className = 'nfl-danger';
@@ -734,107 +764,243 @@
         remove.disabled = true;
         try {
           const data = await clientsApi('/delete', { id: client.id });
+          expandedClients.delete(client.id);
           await loadClients();
           clientMessage(data.message || 'Cliente removido.');
         } catch (error) { clientMessage(error.message); } finally { remove.disabled = false; }
       };
       actions.append(detail, remove);
       tr.append(actions);
+
       rows.append(tr);
+      if (open) rows.append(clientEmailsRow(client));
     });
   }
 
-  function openClientDetail(client) {
-    const box = el('nfl-client-detail');
-    if (!box) return;
-    box.hidden = false;
-    box.replaceChildren();
+  // Painel de emails de um cliente: aberto só quando o usuário clica.
+  function clientEmailsRow(client) {
+    const tr = document.createElement('tr');
+    const td = document.createElement('td');
+    td.colSpan = 5;
+    td.style.cssText = 'background:#0d1320;padding:16px 18px;';
+    tr.append(td);
 
-    const title = document.createElement('h4');
-    title.textContent = '👤 ' + client.name + (client.notes ? ' — ' + client.notes : '');
-    title.style.marginTop = '24px';
-    box.append(title);
+    const head = document.createElement('div');
+    head.style.cssText = 'display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-bottom:12px';
 
-    const info = document.createElement('p');
-    info.textContent = 'Cadastrado em ' + (client.created_at_label || '—')
-      + ' · ' + (client.emails || []).length + ' email(s)';
-    box.append(info);
+    const title = document.createElement('strong');
+    title.textContent = '👤 ' + client.name;
 
-    const wrap = document.createElement('div');
-    wrap.className = 'nfl-scroll';
+    const sub = document.createElement('span');
+    sub.style.cssText = 'color:#9ca3af;font-size:0.9rem';
+    const total = (client.emails || []).length;
+    sub.textContent = total + (total === 1 ? ' email' : ' emails')
+      + (client.notes ? ' · ' + client.notes : '');
+
+    const addBtn = document.createElement('button');
+    addBtn.type = 'button';
+    addBtn.className = 'nfl-secondary';
+    addBtn.textContent = '➕ Adicionar emails';
+
+    const closeBtn = document.createElement('button');
+    closeBtn.type = 'button';
+    closeBtn.className = 'nfl-secondary';
+    closeBtn.textContent = 'Fechar';
+    closeBtn.onclick = () => { expandedClients.delete(client.id); renderClients(); };
+
+    head.append(title, sub, addBtn, closeBtn);
+    td.append(head);
+
+    // Formulário para incluir mais emails neste cliente.
+    const form = document.createElement('form');
+    form.hidden = true;
+    form.style.cssText = 'margin:0 0 14px;padding:14px;border:1px solid #2c3a54;border-radius:12px;background:#101827';
+
+    const formTitle = document.createElement('div');
+    formTitle.textContent = 'Adicionar emails a ' + client.name;
+    formTitle.style.cssText = 'font-weight:700;margin-bottom:10px';
+
+    const area = document.createElement('textarea');
+    area.rows = 4;
+    area.maxLength = 60000;
+    area.required = true;
+    area.placeholder = 'Cole a lista, um email por linha (ou separados por vírgula)';
+    area.style.cssText = 'width:100%;box-sizing:border-box';
+
+    const serviceSel = document.createElement('select');
+    serviceSel.style.cssText = 'box-sizing:border-box;padding:10px;background:#101522;color:#fff;'
+      + 'border:1px solid #47536d;border-radius:9px;min-width:200px;margin:10px 8px 0 0';
+    [['netflix', 'Netflix'], ['disney', 'Disney+']].forEach(pair => {
+      const option = document.createElement('option');
+      option.value = pair[0];
+      option.textContent = pair[1];
+      serviceSel.append(option);
+    });
+
+    const startInput = document.createElement('input');
+    startInput.type = 'date';
+    startInput.title = 'Início (opcional)';
+    startInput.style.margin = '10px 8px 0 0';
+
+    const dueInput = document.createElement('input');
+    dueInput.type = 'date';
+    dueInput.title = 'Vencimento (opcional)';
+    dueInput.style.margin = '10px 8px 0 0';
+
+    const submit = document.createElement('button');
+    submit.type = 'submit';
+    submit.textContent = 'Adicionar emails';
+
+    const formMsg = document.createElement('div');
+    formMsg.style.cssText = 'margin-top:8px;color:#9ca3af;font-size:0.9rem';
+
+    form.append(formTitle, area, serviceSel, startInput, dueInput, submit, formMsg);
+    form.onsubmit = async event => {
+      event.preventDefault();
+      const emails = splitEmails(area.value);
+      if (!emails.length) { formMsg.textContent = 'Informe ao menos um email.'; return; }
+      submit.disabled = true;
+      formMsg.textContent = 'Adicionando…';
+      try {
+        const data = await clientsApi('/emails/add', {
+          id: client.id,
+          service: serviceSel.value,
+          emails: emails.map(email => ({
+            email,
+            service: serviceSel.value,
+            started_at: startInput.value,
+            due_at: dueInput.value
+          }))
+        });
+        area.value = '';
+        startInput.value = '';
+        dueInput.value = '';
+        formMsg.textContent = '';
+        await loadClients();
+        clientMessage((data.added || 0) + ' email(s) adicionado(s) a ' + client.name
+          + (data.invalid_emails && data.invalid_emails.length
+            ? '. Inválidos: ' + data.invalid_emails.join(', ') : '') + '.');
+      } catch (error) { formMsg.textContent = error.message; } finally { submit.disabled = false; }
+    };
+
+    addBtn.onclick = () => {
+      form.hidden = !form.hidden;
+      if (!form.hidden) area.focus();
+    };
+    td.append(form);
+
+    // Filtro interno: com 200+ emails é o que torna a lista utilizável.
+    const filter = document.createElement('input');
+    filter.type = 'search';
+    filter.placeholder = 'Filtrar os emails deste cliente…';
+    filter.autocomplete = 'off';
+    filter.style.cssText = 'width:100%;box-sizing:border-box;margin-bottom:10px';
+    td.append(filter);
+
+    const listWrap = document.createElement('div');
+    listWrap.className = 'nfl-scroll';
+    listWrap.style.maxHeight = '340px';
     const table = document.createElement('table');
     table.innerHTML = '<thead><tr><th>Email</th><th>Serviço</th><th>Início</th>'
       + '<th>Vencimento</th><th>Ações</th></tr></thead>';
     const tbody = document.createElement('tbody');
-    if (!(client.emails || []).length) {
-      const tr = document.createElement('tr');
-      const td = document.createElement('td');
-      td.colSpan = 5;
-      td.textContent = 'Nenhum email cadastrado para este cliente.';
-      tr.append(td);
-      tbody.append(tr);
+    table.append(tbody);
+    listWrap.append(table);
+    td.append(listWrap);
+
+    const counter = document.createElement('div');
+    counter.style.cssText = 'margin-top:8px;color:#9ca3af;font-size:0.85rem';
+    td.append(counter);
+
+    function emptyRow(text) {
+      const row = document.createElement('tr');
+      const cell = document.createElement('td');
+      cell.colSpan = 5;
+      cell.textContent = text;
+      row.append(cell);
+      return row;
     }
-    (client.emails || []).forEach(item => {
-      const tr = document.createElement('tr');
-      [item.email, item.service_name, item.started_at || '—'].forEach(text => {
-        const td = document.createElement('td');
-        td.textContent = text;
-        tr.append(td);
-      });
+
+    function buildRow(item) {
+      const row = document.createElement('tr');
+
+      const emailTd = document.createElement('td');
+      emailTd.textContent = item.email;
+      emailTd.style.fontFamily = 'ui-monospace,monospace';
+      row.append(emailTd);
+
+      const serviceTd = document.createElement('td');
+      serviceTd.textContent = item.service_name;
+      row.append(serviceTd);
+
+      const startTd = document.createElement('td');
+      startTd.textContent = item.started_at || '—';
+      row.append(startTd);
+
       const dueTd = document.createElement('td');
       dueTd.textContent = item.due_at || '—';
       if (item.due_at) dueTd.style.color = item.overdue ? '#f87171' : '#4ade80';
-      tr.append(dueTd);
+      row.append(dueTd);
 
-      const actions = document.createElement('td');
-      const editDates = document.createElement('button');
-      editDates.type = 'button';
-      editDates.className = 'nfl-secondary';
-      editDates.textContent = 'Datas';
-      editDates.onclick = async () => {
+      const actTd = document.createElement('td');
+
+      const datesBtn = document.createElement('button');
+      datesBtn.type = 'button';
+      datesBtn.className = 'nfl-secondary';
+      datesBtn.textContent = 'Datas';
+      datesBtn.onclick = async () => {
         const started = prompt('Data de início (AAAA-MM-DD), vazio para limpar:', item.started_raw || '');
         if (started === null) return;
         const due = prompt('Data de vencimento (AAAA-MM-DD), vazio para limpar:', item.due_raw || '');
         if (due === null) return;
-        editDates.disabled = true;
+        datesBtn.disabled = true;
         try {
           await clientsApi('/emails/update', { id: item.id, started_at: started, due_at: due });
           await loadClients();
-          const fresh = clientItems.find(c => c.id === client.id);
-          if (fresh) openClientDetail(fresh);
           clientMessage('Datas atualizadas para ' + item.email + '.');
-        } catch (error) { clientMessage(error.message); } finally { editDates.disabled = false; }
+        } catch (error) { clientMessage(error.message); } finally { datesBtn.disabled = false; }
       };
 
-      const removeEmail = document.createElement('button');
-      removeEmail.type = 'button';
-      removeEmail.className = 'nfl-danger';
-      removeEmail.textContent = 'Remover';
-      removeEmail.onclick = async () => {
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'nfl-danger';
+      removeBtn.textContent = 'Remover';
+      removeBtn.onclick = async () => {
         if (!confirm('Remover ' + item.email + ' do cadastro deste cliente?')) return;
-        removeEmail.disabled = true;
+        removeBtn.disabled = true;
         try {
           await clientsApi('/emails/delete', { id: item.id });
           await loadClients();
-          const fresh = clientItems.find(c => c.id === client.id);
-          if (fresh) openClientDetail(fresh);
           clientMessage('Email removido do cadastro.');
-        } catch (error) { clientMessage(error.message); } finally { removeEmail.disabled = false; }
+        } catch (error) { clientMessage(error.message); } finally { removeBtn.disabled = false; }
       };
-      actions.append(editDates, removeEmail);
-      tr.append(actions);
-      tbody.append(tr);
-    });
-    table.append(tbody);
-    wrap.append(table);
-    box.append(wrap);
 
-    const close = document.createElement('button');
-    close.type = 'button';
-    close.className = 'nfl-secondary';
-    close.textContent = 'Fechar detalhes';
-    close.onclick = () => { box.hidden = true; box.replaceChildren(); };
-    box.append(close);
+      actTd.append(datesBtn, removeBtn);
+      row.append(actTd);
+      return row;
+    }
+
+    function paintEmails() {
+      const q = filter.value.trim().toLowerCase();
+      const all = (clientItems.find(c => c.id === client.id) || client).emails || [];
+      const shown = q ? all.filter(item => item.email.includes(q)) : all;
+      tbody.replaceChildren();
+      if (!all.length) {
+        tbody.append(emptyRow('Nenhum email cadastrado para este cliente. Use "Adicionar emails".'));
+      } else if (!shown.length) {
+        tbody.append(emptyRow('Nenhum email corresponde a "' + q + '".'));
+      } else {
+        shown.forEach(item => tbody.append(buildRow(item)));
+      }
+      counter.textContent = q
+        ? shown.length + ' de ' + all.length + ' email(s)'
+        : all.length + ' email(s) no total';
+      listWrap.hidden = !all.length;
+    }
+
+    filter.addEventListener('input', paintEmails);
+    paintEmails();
+    return tr;
   }
 
   async function loadClients() {
