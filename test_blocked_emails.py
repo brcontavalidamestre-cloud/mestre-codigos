@@ -362,6 +362,164 @@ def main():
         conn.close()
         check('netflix do limpar1 continua vinculado', restou == [('netflix',)], restou)
 
+        print('\n[18.1] Cadastro de clientes: começa vazio e é só do principal')
+        r = c.get('/api/admin/clients')
+        check('GET /api/admin/clients responde 200', r.status_code == 200, r.status_code)
+        check('cadastro começa vazio', r.get_json().get('items') == [], r.get_json())
+        login_manager(c, 'mgr1')
+        check('sub-admin recebe 403 no cadastro', c.get('/api/admin/clients').status_code == 403)
+        check('sub-admin não cria cliente',
+              c.post('/api/admin/clients', json={'name': 'X', 'emails': 'x@y.com'}).status_code == 403)
+        login_principal(c)
+
+        print('\n[18.2] Criar cliente com nome, lista de emails, serviço e datas')
+        r = c.post('/api/admin/clients', json={
+            'name': 'João Silva',
+            'service': 'netflix',
+            'notes': 'pagou até dia 10',
+            'emails': 'joao1@cliente.com\njoao2@cliente.com'
+        })
+        check('POST cria cliente (201)', r.status_code == 201, r.get_json())
+        created = r.get_json()
+        check('2 emails cadastrados', created.get('added') == 2, created.get('added'))
+        client_id = created['item']['id']
+        check('nome gravado', created['item']['name'] == 'João Silva', created['item']['name'])
+        servicos = {e['service'] for e in created['item']['emails']}
+        check('serviço netflix nos emails', servicos == {'netflix'}, servicos)
+        check('nome do serviço legível',
+              all(e['service_name'] == 'Netflix' for e in created['item']['emails']),
+              created['item']['emails'])
+
+        r = c.post('/api/admin/clients', json={
+            'name': 'Maria Disney',
+            'service': 'disney',
+            'emails': [{'email': 'maria1@cliente.com', 'service': 'disney',
+                        'started_at': '2026-01-10', 'due_at': '2026-02-10'}]
+        })
+        check('cliente Disney+ criado', r.status_code == 201, r.get_json())
+        maria = r.get_json()['item']
+        maria_email = maria['emails'][0]
+        check('serviço disney gravado', maria_email['service'] == 'disney', maria_email)
+        check('data de início formatada', maria_email['started_at'] == '10/01/2026', maria_email)
+        check('data de vencimento formatada', maria_email['due_at'] == '10/02/2026', maria_email)
+        check('vencimento contado em dias', isinstance(maria_email['days_left'], int), maria_email)
+
+        r = c.post('/api/admin/clients', json={'name': '', 'emails': 'a@b.com'})
+        check('cliente sem nome é recusado (400)', r.status_code == 400, r.get_json())
+        r = c.post('/api/admin/clients', json={'name': 'Sem Email', 'emails': ''})
+        check('cliente sem email é aceito ou recusado sem quebrar', r.status_code in (201, 400),
+              r.status_code)
+
+        print('\n[18.3] Listagem traz cliente com emails e datas')
+        r = c.get('/api/admin/clients')
+        nomes = {i['name'] for i in r.get_json()['items']}
+        check('os dois clientes aparecem', {'João Silva', 'Maria Disney'} <= nomes, nomes)
+        joao = [i for i in r.get_json()['items'] if i['name'] == 'João Silva'][0]
+        check('emails do João na listagem', len(joao['emails']) == 2, joao['emails'])
+        check('contador de emails', joao['email_count'] == 2, joao['email_count'])
+
+        print('\n[18.4] Editar datas de um email do cadastro')
+        target = joao['emails'][0]
+        r = c.post('/api/admin/clients/emails/update',
+                   json={'id': target['id'], 'started_at': '2026-03-01', 'due_at': '2026-04-01'})
+        check('datas atualizadas (200)', r.status_code == 200, r.get_json())
+        item = r.get_json()['item']
+        check('início atualizado', item['started_at'] == '01/03/2026', item)
+        check('vencimento atualizado', item['due_at'] == '01/04/2026', item)
+        r = c.post('/api/admin/clients/emails/update', json={'id': target['id'], 'started_at': '', 'due_at': ''})
+        check('datas podem ser limpas', r.status_code == 200 and r.get_json()['item']['due_at'] == '',
+              r.get_json())
+
+        print('\n[18.5] Substituir email antigo pelo novo (cadastro + link)')
+        login_principal(c)
+        r = c.post('/api/admin/netflix-links', json={'email': 'troca-velho@cliente.com', 'service': 'netflix',
+                                                     'client_name': 'Substituição'})
+        check('link criado para o email antigo', r.status_code == 201, r.get_json())
+        url_antiga = r.get_json()['item']['url']
+        token_antigo = url_antiga.rsplit('#', 1)[-1]
+        r = c.post('/api/admin/clients', json={'name': 'Cliente Troca', 'service': 'netflix',
+                                               'emails': 'troca-velho@cliente.com'})
+        check('cliente de troca criado', r.status_code == 201, r.get_json())
+        troca_id = r.get_json()['item']['id']
+
+        r = c.post('/api/admin/clients/replace',
+                   json={'id': troca_id, 'old_email': 'troca-velho@cliente.com', 'new_email': 'troca-novo@cliente.com'})
+        body = r.get_json()
+        check('substituição aceita (200)', r.status_code == 200, body)
+        check('cadastro aponta para o email novo',
+              [e['email'] for e in body['client']['emails']] == ['troca-novo@cliente.com'], body['client'])
+        check('1 link movido', len(body['moved_links']) == 1, body['moved_links'])
+        check('link mantém o mesmo token', body['moved_links'][0]['url'].endswith('#' + token_antigo),
+              body['moved_links'])
+        conn = sqlite3.connect(db_file)
+        linhas = conn.execute("SELECT email FROM links WHERE email IN "
+                              "('troca-velho@cliente.com','troca-novo@cliente.com')").fetchall()
+        conn.close()
+        check('tabela links só tem o email novo', linhas == [('troca-novo@cliente.com',)], linhas)
+
+        print('\n[18.6] Substituição é registrada no histórico')
+        r = c.get('/api/admin/clients/replacements')
+        hist = r.get_json()['items']
+        check('histórico com 1 registro', len(hist) == 1, hist)
+        check('histórico: antigo -> novo',
+              hist[0]['old_email'] == 'troca-velho@cliente.com' and hist[0]['new_email'] == 'troca-novo@cliente.com', hist)
+
+        print('\n[18.7] Email novo bloqueado não pode ser usado na substituição')
+        r = c.post('/api/admin/blocked-emails',
+                   json={'emails': 'bloqueado-troca@cliente.com', 'services': ['netflix', 'disney']})
+        check('bloqueio do email novo criado', r.status_code == 200, r.get_json())
+        r = c.post('/api/admin/clients/replace',
+                   json={'id': troca_id, 'old_email': 'troca-novo@cliente.com',
+                         'new_email': 'bloqueado-troca@cliente.com'})
+        check('substituição recusada (409)', r.status_code == 409, r.get_json())
+        check('mensagem fala da lista de bloqueio',
+              'bloqueio' in (r.get_json().get('message') or '').lower(), r.get_json())
+        conn = sqlite3.connect(db_file)
+        continua = conn.execute(
+            "SELECT email FROM links WHERE email='troca-novo@cliente.com'").fetchall()
+        conn.close()
+        check('link continua no email novo (nada mudou)', continua == [('troca-novo@cliente.com',)], continua)
+
+        print('\n[18.8] Substituição sem correspondência responde 404')
+        r = c.post('/api/admin/clients/replace',
+                   json={'old_email': 'inexistente@cliente.com', 'new_email': 'outro@cliente.com'})
+        check('404 quando não há nada para trocar', r.status_code == 404, r.get_json())
+
+        print('\n[18.9] Remover email do cadastro não mexe em links')
+        conn = sqlite3.connect(db_file)
+        antes = conn.execute("SELECT COUNT(*) FROM links WHERE email='troca-novo@cliente.com'").fetchone()[0]
+        conn.close()
+        r = c.post('/api/admin/clients/emails/delete', json={'id': body['client']['emails'][0]['id']})
+        check('email removido do cadastro (200)', r.status_code == 200, r.get_json())
+        conn = sqlite3.connect(db_file)
+        depois = conn.execute("SELECT COUNT(*) FROM links WHERE email='troca-novo@cliente.com'").fetchone()[0]
+        conn.close()
+        check('link do cliente continua intacto', antes == depois == 1, (antes, depois))
+
+        print('\n[18.10] Remover cliente apaga só o cadastro')
+        r = c.post('/api/admin/clients/delete', json={'id': troca_id})
+        check('cliente removido (200)', r.status_code == 200, r.get_json())
+        check('mensagem diz que nenhum link mudou',
+              'Nenhum link foi alterado' in (r.get_json().get('message') or ''), r.get_json())
+        nomes = {i['name'] for i in c.get('/api/admin/clients').get_json()['items']}
+        check('cliente fora da listagem', 'Cliente Troca' not in nomes, nomes)
+        conn = sqlite3.connect(db_file)
+        sobra = conn.execute("SELECT email FROM links WHERE email='troca-novo@cliente.com'").fetchall()
+        orfao = conn.execute("SELECT COUNT(*) FROM client_emails WHERE client_id=?",
+                             (troca_id,)).fetchone()[0]
+        conn.close()
+        check('link sobrevive à remoção do cliente', sobra == [('troca-novo@cliente.com',)], sobra)
+        check('emails do cliente removido saíram do cadastro', orfao == 0, orfao)
+
+        print('\n[18.11] Nenhuma tabela antiga foi perdida')
+        conn = sqlite3.connect(db_file)
+        tables = {t[0] for t in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        conn.close()
+        check('clients/client_emails/email_replacements criadas',
+              {'clients', 'client_emails', 'email_replacements'} <= tables, tables)
+        check('links e blocked_emails continuam lá',
+              {'links', 'blocked_emails', 'netflix_admins'} <= tables, tables)
+
     print('\n================ RESUMO ================')
     print('PASS: %d   FAIL: %d' % (passed, failed))
     return 1 if failed else 0

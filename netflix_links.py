@@ -242,6 +242,31 @@ def register_links(app, data_dir, search, search_alls=None):
                                 previous_services TEXT NOT NULL DEFAULT '',
                                 removed_links TEXT NOT NULL DEFAULT '')''')
                             ensure_blocked_columns(conn)
+                            # Cadastro de clientes (controle interno do admin principal).
+                            # Tabelas novas: não alteram nada do que já existe.
+                            conn.execute('''CREATE TABLE IF NOT EXISTS clients (
+                                id TEXT PRIMARY KEY, name TEXT NOT NULL,
+                                notes TEXT NOT NULL DEFAULT '',
+                                created_at INTEGER NOT NULL,
+                                updated_at INTEGER NOT NULL)''')
+                            conn.execute('''CREATE TABLE IF NOT EXISTS client_emails (
+                                id TEXT PRIMARY KEY, client_id TEXT NOT NULL,
+                                email TEXT NOT NULL, service TEXT NOT NULL DEFAULT 'netflix',
+                                started_at INTEGER NOT NULL DEFAULT 0,
+                                due_at INTEGER NOT NULL DEFAULT 0,
+                                created_at INTEGER NOT NULL,
+                                updated_at INTEGER NOT NULL)''')
+                            conn.execute('CREATE INDEX IF NOT EXISTS client_emails_client_idx'
+                                         ' ON client_emails(client_id)')
+                            conn.execute('CREATE INDEX IF NOT EXISTS client_emails_email_idx'
+                                         ' ON client_emails(email)')
+                            conn.execute('''CREATE TABLE IF NOT EXISTS email_replacements (
+                                id TEXT PRIMARY KEY, client_id TEXT NOT NULL,
+                                client_name TEXT NOT NULL DEFAULT '',
+                                old_email TEXT NOT NULL, new_email TEXT NOT NULL,
+                                service TEXT NOT NULL DEFAULT '',
+                                replaced_at INTEGER NOT NULL,
+                                replaced_by TEXT NOT NULL DEFAULT '')''')
                         os.chmod(db_path, 0o600)
                         schema_ready = True
             with conn:
@@ -360,6 +385,59 @@ def register_links(app, data_dir, search, search_alls=None):
         invalid = [s for s in unique if len(s) > 254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', s)]
         return [s for s in unique if s not in invalid], invalid
 
+    def parse_date(raw):
+        """Converte 'AAAA-MM-DD' (ou dd/mm/aaaa) em epoch. 0 = sem data."""
+        text = str(raw or '').strip()
+        if not text:
+            return 0
+        for fmt in ('%Y-%m-%d', '%d/%m/%Y', '%d/%m/%y'):
+            try:
+                return int(time.mktime(time.strptime(text, fmt)))
+            except (TypeError, ValueError):
+                continue
+        return 0
+
+    def date_label(value):
+        try:
+            stamp = int(value or 0)
+        except (TypeError, ValueError):
+            stamp = 0
+        return time.strftime('%d/%m/%Y', time.localtime(stamp)) if stamp else ''
+
+    def client_email_payload(row):
+        keys = row.keys()
+        service = normalize_service(row['service'] if 'service' in keys else DEFAULT_SERVICE)
+        due = int(row['due_at'] or 0) if 'due_at' in keys else 0
+        days_left = None
+        if due:
+            days_left = int((due - int(time.time())) // 86400)
+        return {
+            'id': row['id'],
+            'client_id': row['client_id'],
+            'email': row['email'],
+            'service': service,
+            'service_name': SERVICES[service]['name'],
+            'started_at': date_label(row['started_at'] if 'started_at' in keys else 0),
+            'due_at': date_label(due),
+            'due_raw': time.strftime('%Y-%m-%d', time.localtime(due)) if due else '',
+            'started_raw': (time.strftime('%Y-%m-%d', time.localtime(int(row['started_at'])))
+                            if 'started_at' in keys and int(row['started_at'] or 0) else ''),
+            'days_left': days_left,
+            'overdue': bool(due) and due < int(time.time()),
+            'created_at': row['created_at'] if 'created_at' in keys else 0,
+        }
+
+    def client_payload(row, emails):
+        return {
+            'id': row['id'],
+            'name': row['name'],
+            'notes': row['notes'] or '',
+            'created_at': row['created_at'],
+            'created_at_label': date_label(row['created_at']),
+            'email_count': len(emails),
+            'emails': [client_email_payload(item) for item in emails],
+        }
+
     def blocked_services(raw):
         """Serviços de um bloqueio. Conjunto vazio significa "todos os serviços".
 
@@ -458,6 +536,13 @@ def register_links(app, data_dir, search, search_alls=None):
                     'text-decoration:none;font-size:1.15rem;font-weight:800;'
                     'border:2px solid #f87171;color:#ffd9d9;background:#2b1414;">'
                     '🚫 Emails bloqueados — não vincular a nenhum cliente</a>'
+                )
+                bars += (
+                    '<a id="nfl-nav-link-clients" href="/admin/netflix-links?tab=clients" '
+                    'style="display:block;margin:16px 0;padding:22px;border-radius:16px;'
+                    'text-decoration:none;font-size:1.15rem;font-weight:800;'
+                    'border:2px solid #60a5fa;color:#dbeafe;background:#16233b;">'
+                    '👥 Clientes — cadastro de emails e datas (controle interno)</a>'
                 )
                 page = page.replace('<div class="main">', '<div class="main">' + bars, 1)
                 response.set_data(page)
@@ -969,6 +1054,331 @@ def register_links(app, data_dir, search, search_alls=None):
                        message='Lista de bloqueio apagada (%d email(s)). '
                                'Os links antigos não foram devolvidos — vincule os emails '
                                'novamente para gerar links novos.' % result.rowcount)
+
+    # ------------------------------------------------------------------
+    # Cadastro de clientes: controle interno do admin principal.
+    # Nada aqui altera links, tokens ou bloqueios — é só organização.
+    # ------------------------------------------------------------------
+    def parse_client_emails(raw, default_service=DEFAULT_SERVICE):
+        """Aceita lista de dicts ou texto e devolve (itens, inválidos)."""
+        items, invalid = [], []
+        if isinstance(raw, str):
+            emails, invalid = parse_emails(raw, limit=200)
+            items = [{'email': e, 'service': normalize_service(default_service),
+                      'started_at': '', 'due_at': ''} for e in emails]
+            return items, invalid
+        if not isinstance(raw, list):
+            return [], []
+        seen = set()
+        for entry in raw[:200]:
+            if isinstance(entry, str):
+                entry = {'email': entry}
+            if not isinstance(entry, dict):
+                continue
+            email = str(entry.get('email', '')).strip().lower()
+            if not email or email in seen:
+                continue
+            if len(email) > 254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', email):
+                invalid.append(email)
+                continue
+            seen.add(email)
+            items.append({'email': email,
+                          'service': normalize_service(entry.get('service')),
+                          'started_at': str(entry.get('started_at') or '').strip(),
+                          'due_at': str(entry.get('due_at') or '').strip()})
+        return items, invalid
+
+    def save_client_email(conn, client_id, email, service, started_at, due_at, now):
+        existing = conn.execute(
+            'SELECT id FROM client_emails WHERE client_id=? AND email=? AND service=?',
+            (client_id, email, service)).fetchone()
+        start_epoch = parse_date(started_at)
+        due_epoch = parse_date(due_at)
+        if existing:
+            conn.execute('UPDATE client_emails SET started_at=?,due_at=?,updated_at=? WHERE id=?',
+                         (start_epoch, due_epoch, now, existing['id']))
+            return existing['id'], False
+        new_id = secrets.token_hex(12)
+        conn.execute(
+            'INSERT INTO client_emails(id,client_id,email,service,started_at,due_at,created_at,updated_at)'
+            ' VALUES(?,?,?,?,?,?,?,?)',
+            (new_id, client_id, email, service, start_epoch, due_epoch, now, now))
+        return new_id, True
+
+    @bp.route('/api/admin/clients', methods=['GET', 'POST'])
+    @admin_only
+    def principal_clients():
+        if request.method == 'GET':
+            with db() as conn:
+                rows = conn.execute('SELECT * FROM clients ORDER BY name COLLATE NOCASE').fetchall()
+                by_client = {}
+                for item in conn.execute('SELECT * FROM client_emails ORDER BY service,email').fetchall():
+                    by_client.setdefault(item['client_id'], []).append(item)
+            return jsonify(success=True,
+                           items=[client_payload(r, by_client.get(r['id'], [])) for r in rows])
+
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify(success=False, message='Dados inválidos.'), 400
+        name = parse_client_name(data.get('name'))
+        if not name:
+            return jsonify(success=False, message='Informe o nome do cliente.'), 400
+        notes = parse_client_name(data.get('notes'))[:400]
+        items, invalid = parse_client_emails(
+            data.get('emails', data.get('emails_text', '')),
+            data.get('service') or DEFAULT_SERVICE)
+        now = int(time.time())
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            client_id = secrets.token_hex(12)
+            conn.execute('INSERT INTO clients(id,name,notes,created_at,updated_at) VALUES(?,?,?,?,?)',
+                         (client_id, name, notes, now, now))
+            for item in items:
+                save_client_email(conn, client_id, item['email'], item['service'],
+                                  item['started_at'], item['due_at'], now)
+            row = conn.execute('SELECT * FROM clients WHERE id=?', (client_id,)).fetchone()
+            emails = conn.execute('SELECT * FROM client_emails WHERE client_id=?', (client_id,)).fetchall()
+        return jsonify(success=True, item=client_payload(row, emails),
+                       added=len(items), invalid_emails=invalid,
+                       message='Cliente cadastrado.'), 201
+
+    @bp.post('/api/admin/clients/update')
+    @admin_only
+    def principal_client_update():
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify(success=False, message='Dados inválidos.'), 400
+        client_id = str(data.get('id', '')).strip()
+        name = parse_client_name(data.get('name'))
+        notes = parse_client_name(data.get('notes'))[:400]
+        if not client_id or not name:
+            return jsonify(success=False, message='Informe o cliente e o nome.'), 400
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if not conn.execute('SELECT 1 FROM clients WHERE id=?', (client_id,)).fetchone():
+                return jsonify(success=False, message='Cliente não encontrado.'), 404
+            conn.execute('UPDATE clients SET name=?,notes=?,updated_at=? WHERE id=?',
+                         (name, notes, int(time.time()), client_id))
+            row = conn.execute('SELECT * FROM clients WHERE id=?', (client_id,)).fetchone()
+            emails = conn.execute('SELECT * FROM client_emails WHERE client_id=?', (client_id,)).fetchall()
+        return jsonify(success=True, item=client_payload(row, emails))
+
+    @bp.post('/api/admin/clients/delete')
+    @admin_only
+    def principal_client_delete():
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify(success=False, message='Dados inválidos.'), 400
+        client_id = str(data.get('id', '')).strip()
+        if not client_id:
+            return jsonify(success=False, message='Informe o cliente.'), 400
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if not conn.execute('SELECT 1 FROM clients WHERE id=?', (client_id,)).fetchone():
+                return jsonify(success=False, message='Cliente não encontrado.'), 404
+            conn.execute('DELETE FROM client_emails WHERE client_id=?', (client_id,))
+            conn.execute('DELETE FROM clients WHERE id=?', (client_id,))
+        return jsonify(success=True,
+                       message='Cliente removido do cadastro. Nenhum link foi alterado.')
+
+    @bp.post('/api/admin/clients/emails/add')
+    @admin_only
+    def principal_client_add_emails():
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify(success=False, message='Dados inválidos.'), 400
+        client_id = str(data.get('id', '')).strip()
+        items, invalid = parse_client_emails(
+            data.get('emails', data.get('emails_text', '')),
+            data.get('service') or DEFAULT_SERVICE)
+        if not client_id or not items:
+            return jsonify(success=False, message='Informe o cliente e ao menos um email.',
+                           invalid_emails=invalid), 400
+        now = int(time.time())
+        added = 0
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if not conn.execute('SELECT 1 FROM clients WHERE id=?', (client_id,)).fetchone():
+                return jsonify(success=False, message='Cliente não encontrado.'), 404
+            for item in items:
+                _, created = save_client_email(conn, client_id, item['email'], item['service'],
+                                               item['started_at'], item['due_at'], now)
+                added += 1 if created else 0
+            conn.execute('UPDATE clients SET updated_at=? WHERE id=?', (now, client_id))
+            row = conn.execute('SELECT * FROM clients WHERE id=?', (client_id,)).fetchone()
+            emails = conn.execute('SELECT * FROM client_emails WHERE client_id=?', (client_id,)).fetchall()
+        return jsonify(success=True, item=client_payload(row, emails), added=added,
+                       invalid_emails=invalid, message='Emails adicionados ao cliente.')
+
+    @bp.post('/api/admin/clients/emails/update')
+    @admin_only
+    def principal_client_update_email():
+        """Edita as datas (início / vencimento) de um email do cliente."""
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify(success=False, message='Dados inválidos.'), 400
+        email_id = str(data.get('id', '')).strip()
+        if not email_id:
+            return jsonify(success=False, message='Informe o email.'), 400
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT * FROM client_emails WHERE id=?', (email_id,)).fetchone()
+            if not row:
+                return jsonify(success=False, message='Email não encontrado no cadastro.'), 404
+            start_raw = data.get('started_at', row['started_at'])
+            due_raw = data.get('due_at', row['due_at'])
+            if isinstance(start_raw, (int, float)):
+                start_raw = time.strftime('%Y-%m-%d', time.localtime(int(start_raw)))
+            if isinstance(due_raw, (int, float)):
+                due_raw = time.strftime('%Y-%m-%d', time.localtime(int(due_raw)))
+            conn.execute('UPDATE client_emails SET started_at=?,due_at=?,updated_at=? WHERE id=?',
+                         (parse_date(start_raw), parse_date(due_raw), int(time.time()), email_id))
+            conn.execute('UPDATE clients SET updated_at=? WHERE id=?',
+                         (int(time.time()), row['client_id']))
+            fresh = conn.execute('SELECT * FROM client_emails WHERE id=?', (email_id,)).fetchone()
+        return jsonify(success=True, item=client_email_payload(fresh), message='Datas atualizadas.')
+
+    @bp.post('/api/admin/clients/emails/delete')
+    @admin_only
+    def principal_client_delete_email():
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify(success=False, message='Dados inválidos.'), 400
+        email_id = str(data.get('id', '')).strip()
+        if not email_id:
+            return jsonify(success=False, message='Informe o email.'), 400
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT * FROM client_emails WHERE id=?', (email_id,)).fetchone()
+            if not row:
+                return jsonify(success=False, message='Email não encontrado no cadastro.'), 404
+            conn.execute('DELETE FROM client_emails WHERE id=?', (email_id,))
+            conn.execute('UPDATE clients SET updated_at=? WHERE id=?',
+                         (int(time.time()), row['client_id']))
+        return jsonify(success=True, message='Email removido do cadastro. Nenhum link foi alterado.')
+
+    @bp.post('/api/admin/clients/replace')
+    @admin_only
+    def principal_client_replace():
+        """Substitui o email antigo pelo novo no cadastro e no link de acesso.
+
+        O link do cliente passa a valer para o email novo, mantendo token, dono,
+        nome do cliente e validade. O email novo não pode estar na lista de
+        bloqueio nem já vinculado em outro acesso.
+        """
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify(success=False, message='Dados inválidos.'), 400
+        old_email = str(data.get('old_email', '')).strip().lower()
+        new_email = str(data.get('new_email', '')).strip().lower()
+        client_id = str(data.get('id', data.get('client_id', ''))).strip()
+        service_filter = data.get('service')
+        if not old_email or not new_email:
+            return jsonify(success=False, message='Informe o email antigo e o novo.'), 400
+        for value in (old_email, new_email):
+            if len(value) > 254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', value):
+                return jsonify(success=False, message='Informe emails válidos.'), 400
+        if old_email == new_email:
+            return jsonify(success=False, message='O email novo é igual ao antigo.'), 400
+        now = int(time.time())
+        moved_links, moved_emails, skipped, already_linked = [], [], [], []
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            if blocked_emails_set(conn, [new_email]):
+                return jsonify(success=False,
+                               message='O email novo está na lista de bloqueio. '
+                                       'Desbloqueie antes de usar esse email.'), 409
+            if not client_id:
+                found = conn.execute(
+                    'SELECT DISTINCT client_id FROM client_emails WHERE email=?', (old_email,)).fetchall()
+                if len(found) == 1:
+                    client_id = found[0]['client_id']
+            # 1) Cadastro do cliente
+            if client_id:
+                rows = conn.execute(
+                    'SELECT * FROM client_emails WHERE client_id=? AND email=?',
+                    (client_id, old_email)).fetchall()
+                if service_filter:
+                    wanted = normalize_service(service_filter)
+                    rows = [r for r in rows if r['service'] == wanted]
+                for row in rows:
+                    clash = conn.execute(
+                        'SELECT id FROM client_emails WHERE client_id=? AND email=? AND service=?',
+                        (client_id, new_email, row['service'])).fetchone()
+                    if clash:
+                        conn.execute('DELETE FROM client_emails WHERE id=?', (row['id'],))
+                        skipped.append(row['service'])
+                        continue
+                    conn.execute('UPDATE client_emails SET email=?,updated_at=? WHERE id=?',
+                                 (new_email, now, row['id']))
+                    moved_emails.append({'service': row['service'],
+                                         'service_name': SERVICES[normalize_service(row['service'])]['name']})
+                conn.execute('UPDATE clients SET updated_at=? WHERE id=?', (now, client_id))
+            # 2) Link de acesso já entregue ao cliente
+            links = conn.execute('SELECT * FROM links WHERE email=?', (old_email,)).fetchall()
+            if service_filter:
+                wanted = normalize_service(service_filter)
+                links = [r for r in links if r['service'] == wanted]
+            for row in links:
+                if conn.execute('SELECT 1 FROM links WHERE email=? AND service=?',
+                                (new_email, row['service'])).fetchone():
+                    # O email novo já tem link neste serviço: mantém o dele e avisa.
+                    already_linked.append({'service': row['service'],
+                                           'service_name': SERVICES[normalize_service(row['service'])]['name']})
+                    continue
+                clash_token = conn.execute(
+                    'SELECT 1 FROM links WHERE digest=? AND NOT (email=? AND service=?)',
+                    (row['digest'], old_email, row['service'])).fetchone()
+                if clash_token:
+                    continue
+                conn.execute('UPDATE links SET email=?,updated_at=? WHERE email=? AND service=?',
+                             (new_email, now, old_email, row['service']))
+                moved_links.append({'service': row['service'],
+                                    'service_name': SERVICES[normalize_service(row['service'])]['name'],
+                                    'url': 'https://' + HOST + SERVICES[normalize_service(row['service'])]['path']
+                                           + '#' + row['token']})
+            if not moved_emails and not moved_links:
+                return jsonify(success=False,
+                               message='Nada para substituir: o email antigo não está no cadastro '
+                                       'nem tem link ativo.'), 404
+            client_row = (conn.execute('SELECT * FROM clients WHERE id=?', (client_id,)).fetchone()
+                          if client_id else None)
+            conn.execute(
+                'INSERT INTO email_replacements(id,client_id,client_name,old_email,new_email,service,'
+                'replaced_at,replaced_by) VALUES(?,?,?,?,?,?,?,?)',
+                (secrets.token_hex(12), client_id,
+                 (client_row['name'] if client_row else ''), old_email, new_email,
+                 (','.join(sorted({m['service'] for m in moved_links} | {m['service'] for m in moved_emails}))),
+                 now, 'admin'))
+            emails = (conn.execute('SELECT * FROM client_emails WHERE client_id=?', (client_id,)).fetchall()
+                      if client_id else [])
+        message = 'Email substituído: %s → %s. %d link(s) do cliente já apontam ' \
+                  'para o email novo.' % (old_email, new_email, len(moved_links))
+        if already_linked:
+            message += (' O email novo já tinha link em %s: o link dele foi mantido, '
+                        'não duplicado.' % ', '.join(sorted({s['service_name'] for s in already_linked})))
+        if skipped:
+            message += ' Cadastro duplicado removido em: %s.' % ', '.join(
+                sorted({SERVICES[normalize_service(s)]['name'] for s in skipped}))
+        return jsonify(success=True,
+                       client=client_payload(client_row, emails) if client_row else None,
+                       moved_emails=moved_emails, moved_links=moved_links, skipped=skipped,
+                       already_linked=already_linked, message=message)
+
+    @bp.get('/api/admin/clients/replacements')
+    @admin_only
+    def principal_client_replacements():
+        with db() as conn:
+            rows = conn.execute(
+                'SELECT * FROM email_replacements ORDER BY replaced_at DESC LIMIT 200').fetchall()
+        items = [{
+            'id': r['id'], 'client_name': r['client_name'] or '—',
+            'old_email': r['old_email'], 'new_email': r['new_email'],
+            'service': r['service'],
+            'replaced_at': date_label(r['replaced_at']),
+            'replaced_at_time': time.strftime('%d/%m/%Y %H:%M', time.localtime(r['replaced_at'])),
+        } for r in rows]
+        return jsonify(success=True, items=items)
 
     @bp.post('/api/admin/netflix-links/delete')
     @manager_only

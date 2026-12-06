@@ -1,0 +1,6 @@
+links-netflix-recuperados.csv
+__pycache__/
+*.pyc
+emails_disney_contrato.txt
+emails_subscriber_agreement.txt
+.backups/

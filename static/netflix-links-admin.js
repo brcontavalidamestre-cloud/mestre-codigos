@@ -21,11 +21,13 @@
   // A aba de emails bloqueados existe apenas no acesso do administrador principal.
   if (identity.principal) {
     SERVICES.push({ key: 'blocked', name: 'Emails bloqueados', icon: '🚫', color: '#f87171', hint: '' });
+    SERVICES.push({ key: 'clients', name: 'Clientes', icon: '👥', color: '#60a5fa', hint: '' });
   }
   byKey = Object.fromEntries(SERVICES.map(item => [item.key, item]));
   const initialParams = new URLSearchParams(location.search);
   currentService = initialParams.get('service');
   if (initialParams.get('tab') === 'blocked' && identity.principal) currentService = 'blocked';
+  if (initialParams.get('tab') === 'clients' && identity.principal) currentService = 'clients';
   if (!byKey[currentService]) currentService = 'netflix';
 
   const back = document.getElementById('nfl-back-link');
@@ -36,7 +38,7 @@
 
   const css = document.createElement('link');
   css.rel = 'stylesheet';
-  css.href = '/static/netflix-links.css?v=14';
+  css.href = '/static/netflix-links.css?v=15';
   document.head.append(css);
 
   const section = document.createElement('section');
@@ -104,6 +106,76 @@
       </div>
       <button id="nfl-blocked-refresh" type="button" class="nfl-secondary">Atualizar lista de bloqueados</button>
       <button id="nfl-blocked-clear" type="button" class="nfl-danger">Apagar toda a lista de bloqueio</button>
+    </div>
+    <div id="nfl-clients-wrap" hidden>
+      <h3>👥 Clientes</h3>
+      <p>Controle interno: nome do cliente, emails e datas. Nada aqui altera links nem bloqueios.</p>
+      <div class="nfl-tabs nfl-client-tabs" role="tablist" aria-label="Área de clientes"></div>
+
+      <div id="nfl-clients-list-pane">
+        <label for="nfl-clients-search">Pesquisar cliente, email ou nome</label>
+        <input id="nfl-clients-search" type="search" placeholder="Digite parte do nome ou do email…" autocomplete="off">
+        <div id="nfl-clients-status" role="status" aria-live="polite"></div>
+        <div class="nfl-scroll">
+          <table>
+            <thead><tr><th>Cliente</th><th>Emails</th><th>Serviços</th><th>Vencimento mais próximo</th><th>Ações</th></tr></thead>
+            <tbody id="nfl-clients-rows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="nfl-clients-new-pane" hidden>
+        <h4>Cadastrar cliente</h4>
+        <form id="nfl-client-form">
+          <label for="nfl-client-form-name" style="width:100%">Nome do cliente</label>
+          <input id="nfl-client-form-name" type="text" maxlength="80" placeholder="Ex.: João Silva" required autocomplete="off">
+          <label for="nfl-client-form-service" style="width:100%">Serviço dos emails</label>
+          <select id="nfl-client-form-service" style="box-sizing:border-box;padding:12px;background:#101522;color:#fff;border:1px solid #47536d;border-radius:9px;min-width:220px">
+            <option value="netflix" selected>Netflix</option>
+            <option value="disney">Disney+</option>
+          </select>
+          <label for="nfl-client-form-emails" style="width:100%">Emails (um por linha)</label>
+          <textarea id="nfl-client-form-emails" rows="6" maxlength="60000" placeholder="cliente1@exemplo.com&#10;cliente2@exemplo.com" required></textarea>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;width:100%">
+            <div style="flex:1;min-width:180px">
+              <label for="nfl-client-form-start">Início (opcional)</label>
+              <input id="nfl-client-form-start" type="date">
+            </div>
+            <div style="flex:1;min-width:180px">
+              <label for="nfl-client-form-due">Vencimento (opcional)</label>
+              <input id="nfl-client-form-due" type="date">
+            </div>
+          </div>
+          <label for="nfl-client-form-notes" style="width:100%">Observações (opcional)</label>
+          <input id="nfl-client-form-notes" type="text" maxlength="400" placeholder="Ex.: pagou até dia 10">
+          <button type="submit" id="nfl-client-form-button">Cadastrar cliente</button>
+        </form>
+      </div>
+
+      <div id="nfl-clients-replace-pane" hidden>
+        <h4>Substituir email</h4>
+        <p>Troca o email antigo pelo novo no cadastro <strong>e no link de acesso</strong> — o cliente continua com o mesmo link, token e validade.</p>
+        <form id="nfl-replace-form">
+          <label for="nfl-replace-client" style="width:100%">Cliente</label>
+          <select id="nfl-replace-client" style="box-sizing:border-box;padding:12px;background:#101522;color:#fff;border:1px solid #47536d;border-radius:9px;min-width:260px">
+            <option value="">— escolha o cliente —</option>
+          </select>
+          <label for="nfl-replace-old" style="width:100%">Email antigo</label>
+          <input id="nfl-replace-old" type="email" maxlength="254" placeholder="antigo@exemplo.com" required autocomplete="off">
+          <label for="nfl-replace-new" style="width:100%">Email novo</label>
+          <input id="nfl-replace-new" type="email" maxlength="254" placeholder="novo@exemplo.com" required autocomplete="off">
+          <button type="submit" id="nfl-replace-button">Substituir email</button>
+        </form>
+        <h4 style="margin-top:28px">Histórico de substituições</h4>
+        <div class="nfl-scroll">
+          <table>
+            <thead><tr><th>Data</th><th>Cliente</th><th>Email antigo</th><th>Email novo</th></tr></thead>
+            <tbody id="nfl-replacements-rows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="nfl-client-detail" hidden></div>
     </div>`;
 
   const main = document.querySelector('.main');
@@ -179,10 +251,13 @@
       button.style.color = active ? cfg.color : '';
     });
     const blocked = currentService === 'blocked';
-    el('nfl-links-wrap').hidden = blocked;
+    const clients = currentService === 'clients';
+    el('nfl-links-wrap').hidden = blocked || clients;
     const blockedWrap = el('nfl-blocked-wrap');
     if (blockedWrap) blockedWrap.hidden = !blocked;
-    if (blocked) return;
+    const clientsWrap = el('nfl-clients-wrap');
+    if (clientsWrap) clientsWrap.hidden = !clients;
+    if (blocked || clients) return;
     const cfg = byKey[currentService];
     el('nfl-create-button').textContent = 'Gerar links ' + cfg.name + ' para os emails';
     el('nfl-add-help').textContent = 'Até 200 emails por vez. Use um por linha ou separe por vírgula ou ponto e vírgula. Emails já cadastrados mantêm seu link atual. Os links gerados aqui são ' + cfg.hint + '.';
@@ -510,6 +585,309 @@
     renderBlocked();
   }
 
+  // ------------------- Clientes (controle interno) -------------------
+  let clientItems = [];
+  let currentClientTab = 'list';
+  const CLIENT_TABS = [
+    { key: 'list', label: '📋 Lista de clientes' },
+    { key: 'new', label: '➕ Cadastrar cliente' },
+    { key: 'replace', label: '🔄 Substituir email' }
+  ];
+  const clientTabBar = section.querySelector('.nfl-client-tabs');
+  const clientTabButtons = CLIENT_TABS.map(cfg => {
+    const button = document.createElement('button');
+    button.type = 'button';
+    button.dataset.clientTab = cfg.key;
+    button.textContent = cfg.label;
+    button.onclick = () => { if (currentClientTab !== cfg.key) switchClientTab(cfg.key); };
+    if (clientTabBar) clientTabBar.append(button);
+    return button;
+  });
+
+  function paintClientTabs() {
+    clientTabButtons.forEach(button => {
+      const active = button.dataset.clientTab === currentClientTab;
+      button.classList.toggle('nfl-tab-active', active);
+      button.setAttribute('aria-selected', String(active));
+    });
+    const panes = {
+      list: 'nfl-clients-list-pane',
+      new: 'nfl-clients-new-pane',
+      replace: 'nfl-clients-replace-pane'
+    };
+    Object.keys(panes).forEach(key => {
+      const pane = el(panes[key]);
+      if (pane) pane.hidden = key !== currentClientTab;
+    });
+    if (currentClientTab !== 'list') {
+      const box = el('nfl-client-detail');
+      if (box) { box.hidden = true; box.replaceChildren(); }
+    }
+  }
+
+  async function switchClientTab(tab) {
+    currentClientTab = tab;
+    paintClientTabs();
+    clientMessage('');
+    if (tab === 'replace') {
+      try { await loadReplacements(); } catch (error) { clientMessage(error.message); }
+    }
+  }
+
+  async function clientsApi(path = '', body) {
+    const response = await fetch('/api/admin/clients' + path, {
+      method: body ? 'POST' : 'GET', cache: 'no-store',
+      headers: body ? { 'Content-Type': 'application/json' } : {},
+      body: body ? JSON.stringify(body) : undefined
+    });
+    const data = await response.json();
+    if (!response.ok || !data.success) throw new Error(data.message || 'Não foi possível concluir.');
+    return data;
+  }
+
+  const clientMessage = text => {
+    const target = el('nfl-clients-status');
+    if (target) target.textContent = text;
+  };
+
+  function nextDue(client) {
+    let best = null;
+    (client.emails || []).forEach(item => {
+      if (!item.due_raw) return;
+      if (!best || item.due_raw < best.due_raw) best = item;
+    });
+    return best;
+  }
+
+  function renderClients() {
+    const rows = el('nfl-clients-rows');
+    if (!rows) return;
+    const searchEl = el('nfl-clients-search');
+    const query = (searchEl ? searchEl.value : '').trim().toLowerCase();
+    const visible = query
+      ? clientItems.filter(client =>
+          String(client.name || '').toLowerCase().includes(query) ||
+          (client.emails || []).some(item => item.email.includes(query)))
+      : clientItems;
+    rows.replaceChildren();
+    if (!clientItems.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.textContent = 'Nenhum cliente cadastrado ainda.';
+      tr.append(td);
+      rows.append(tr);
+      return;
+    }
+    if (!visible.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.textContent = 'Nenhum cliente corresponde a "' + query + '".';
+      tr.append(td);
+      rows.append(tr);
+      return;
+    }
+    visible.forEach(client => {
+      const tr = document.createElement('tr');
+
+      const nameCell = document.createElement('td');
+      nameCell.textContent = client.name;
+      nameCell.style.fontWeight = '700';
+      tr.append(nameCell);
+
+      const emailsCell = document.createElement('td');
+      emailsCell.textContent = (client.emails || []).length
+        ? client.emails.map(item => item.email).join(', ')
+        : '—';
+      tr.append(emailsCell);
+
+      const servicesCell = document.createElement('td');
+      const unique = [...new Set((client.emails || []).map(item => item.service_name))];
+      servicesCell.textContent = unique.length ? unique.join(', ') : '—';
+      tr.append(servicesCell);
+
+      const dueCell = document.createElement('td');
+      const near = nextDue(client);
+      if (near) {
+        dueCell.textContent = near.due_at + (near.overdue ? ' (vencido)' : '');
+        dueCell.style.color = near.overdue ? '#f87171' : '#4ade80';
+      } else {
+        dueCell.textContent = '—';
+        dueCell.style.color = '#9ca3af';
+      }
+      tr.append(dueCell);
+
+      const actions = document.createElement('td');
+      const detail = document.createElement('button');
+      detail.type = 'button';
+      detail.className = 'nfl-secondary';
+      detail.textContent = 'Ver / editar';
+      detail.onclick = () => openClientDetail(client);
+      const remove = document.createElement('button');
+      remove.type = 'button';
+      remove.className = 'nfl-danger';
+      remove.textContent = 'Remover';
+      remove.onclick = async () => {
+        if (!confirm('Remover o cliente ' + client.name + ' do cadastro?\n\n'
+                     + 'Isso apaga só o cadastro de controle. Nenhum link ou bloqueio é alterado.')) return;
+        remove.disabled = true;
+        try {
+          const data = await clientsApi('/delete', { id: client.id });
+          await loadClients();
+          clientMessage(data.message || 'Cliente removido.');
+        } catch (error) { clientMessage(error.message); } finally { remove.disabled = false; }
+      };
+      actions.append(detail, remove);
+      tr.append(actions);
+      rows.append(tr);
+    });
+  }
+
+  function openClientDetail(client) {
+    const box = el('nfl-client-detail');
+    if (!box) return;
+    box.hidden = false;
+    box.replaceChildren();
+
+    const title = document.createElement('h4');
+    title.textContent = '👤 ' + client.name + (client.notes ? ' — ' + client.notes : '');
+    title.style.marginTop = '24px';
+    box.append(title);
+
+    const info = document.createElement('p');
+    info.textContent = 'Cadastrado em ' + (client.created_at_label || '—')
+      + ' · ' + (client.emails || []).length + ' email(s)';
+    box.append(info);
+
+    const wrap = document.createElement('div');
+    wrap.className = 'nfl-scroll';
+    const table = document.createElement('table');
+    table.innerHTML = '<thead><tr><th>Email</th><th>Serviço</th><th>Início</th>'
+      + '<th>Vencimento</th><th>Ações</th></tr></thead>';
+    const tbody = document.createElement('tbody');
+    if (!(client.emails || []).length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 5;
+      td.textContent = 'Nenhum email cadastrado para este cliente.';
+      tr.append(td);
+      tbody.append(tr);
+    }
+    (client.emails || []).forEach(item => {
+      const tr = document.createElement('tr');
+      [item.email, item.service_name, item.started_at || '—'].forEach(text => {
+        const td = document.createElement('td');
+        td.textContent = text;
+        tr.append(td);
+      });
+      const dueTd = document.createElement('td');
+      dueTd.textContent = item.due_at || '—';
+      if (item.due_at) dueTd.style.color = item.overdue ? '#f87171' : '#4ade80';
+      tr.append(dueTd);
+
+      const actions = document.createElement('td');
+      const editDates = document.createElement('button');
+      editDates.type = 'button';
+      editDates.className = 'nfl-secondary';
+      editDates.textContent = 'Datas';
+      editDates.onclick = async () => {
+        const started = prompt('Data de início (AAAA-MM-DD), vazio para limpar:', item.started_raw || '');
+        if (started === null) return;
+        const due = prompt('Data de vencimento (AAAA-MM-DD), vazio para limpar:', item.due_raw || '');
+        if (due === null) return;
+        editDates.disabled = true;
+        try {
+          await clientsApi('/emails/update', { id: item.id, started_at: started, due_at: due });
+          await loadClients();
+          const fresh = clientItems.find(c => c.id === client.id);
+          if (fresh) openClientDetail(fresh);
+          clientMessage('Datas atualizadas para ' + item.email + '.');
+        } catch (error) { clientMessage(error.message); } finally { editDates.disabled = false; }
+      };
+
+      const removeEmail = document.createElement('button');
+      removeEmail.type = 'button';
+      removeEmail.className = 'nfl-danger';
+      removeEmail.textContent = 'Remover';
+      removeEmail.onclick = async () => {
+        if (!confirm('Remover ' + item.email + ' do cadastro deste cliente?')) return;
+        removeEmail.disabled = true;
+        try {
+          await clientsApi('/emails/delete', { id: item.id });
+          await loadClients();
+          const fresh = clientItems.find(c => c.id === client.id);
+          if (fresh) openClientDetail(fresh);
+          clientMessage('Email removido do cadastro.');
+        } catch (error) { clientMessage(error.message); } finally { removeEmail.disabled = false; }
+      };
+      actions.append(editDates, removeEmail);
+      tr.append(actions);
+      tbody.append(tr);
+    });
+    table.append(tbody);
+    wrap.append(table);
+    box.append(wrap);
+
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'nfl-secondary';
+    close.textContent = 'Fechar detalhes';
+    close.onclick = () => { box.hidden = true; box.replaceChildren(); };
+    box.append(close);
+  }
+
+  async function loadClients() {
+    const data = await clientsApi();
+    clientItems = data.items || [];
+    renderClients();
+    const select = el('nfl-replace-client');
+    if (select) {
+      const chosen = select.value;
+      select.replaceChildren();
+      const blank = document.createElement('option');
+      blank.value = '';
+      blank.textContent = '— escolha o cliente —';
+      select.append(blank);
+      clientItems.forEach(client => {
+        const option = document.createElement('option');
+        option.value = client.id;
+        option.textContent = client.name;
+        select.append(option);
+      });
+      select.value = chosen;
+    }
+  }
+
+  async function loadReplacements() {
+    const rows = el('nfl-replacements-rows');
+    if (!rows) return;
+    try {
+      const data = await clientsApi('/replacements');
+      rows.replaceChildren();
+      if (!(data.items || []).length) {
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 4;
+        td.textContent = 'Nenhuma substituição registrada.';
+        tr.append(td);
+        rows.append(tr);
+        return;
+      }
+      data.items.forEach(item => {
+        const tr = document.createElement('tr');
+        [item.replaced_at_time, item.client_name, item.old_email, item.new_email].forEach(text => {
+          const td = document.createElement('td');
+          td.textContent = text || '—';
+          tr.append(td);
+        });
+        rows.append(tr);
+      });
+    } catch (error) {
+      clientMessage(error.message);
+    }
+  }
+
   async function switchStatus(status) {
     currentStatus = status;
     paintStatus();
@@ -524,6 +902,9 @@
     if (service === 'blocked') {
       params.delete('service');
       params.set('tab', 'blocked');
+    } else if (service === 'clients') {
+      params.delete('service');
+      params.set('tab', 'clients');
     } else {
       params.delete('tab');
       params.set('service', service);
@@ -535,6 +916,16 @@
     if (service === 'blocked') {
       message('Carregando emails bloqueados…');
       try { await loadBlocked(); message(''); } catch (error) { blockedItems = []; renderBlocked(); message(error.message); }
+      return;
+    }
+    if (service === 'clients') {
+      paintClientTabs();
+      clientMessage('Carregando clientes…');
+      try {
+        await loadClients();
+        await loadReplacements();
+        clientMessage('');
+      } catch (error) { clientItems = []; renderClients(); clientMessage(error.message); }
       return;
     }
     message('Carregando ' + byKey[service].name + '…');
@@ -637,10 +1028,100 @@
     };
   }
 
+  // ------------------- Clientes: formulários e busca -------------------
+  const clientSearch = el('nfl-clients-search');
+  if (clientSearch) {
+    clientSearch.addEventListener('input', renderClients);
+    clientSearch.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { clientSearch.value = ''; renderClients(); }
+    });
+  }
+
+  const clientForm = el('nfl-client-form');
+  if (clientForm) {
+    clientForm.addEventListener('submit', async event => {
+      event.preventDefault();
+      const button = el('nfl-client-form-button');
+      const name = el('nfl-client-form-name').value.trim();
+      const raw = el('nfl-client-form-emails').value.trim();
+      if (!name) { clientMessage('Informe o nome do cliente.'); return; }
+      if (!raw) { clientMessage('Informe ao menos um email.'); return; }
+      button.disabled = true;
+      const service = el('nfl-client-form-service').value;
+      const started = el('nfl-client-form-start').value;
+      const due = el('nfl-client-form-due').value;
+      const emails = raw.split(/[\s,;]+/).filter(Boolean).map(email => ({
+        email, service, started_at: started, due_at: due
+      }));
+      try {
+        const data = await clientsApi('', {
+          name,
+          service,
+          notes: el('nfl-client-form-notes').value.trim(),
+          emails
+        });
+        el('nfl-client-form-name').value = '';
+        el('nfl-client-form-emails').value = '';
+        el('nfl-client-form-start').value = '';
+        el('nfl-client-form-due').value = '';
+        el('nfl-client-form-notes').value = '';
+        await loadClients();
+        const notes = [(data.added || 0) + ' email(s) cadastrado(s) para ' + name];
+        if (data.invalid_emails && data.invalid_emails.length) {
+          notes.push('Inválidos: ' + data.invalid_emails.join(', '));
+        }
+        switchClientTab('list');
+        clientMessage(notes.join(' · ') + '.');
+      } catch (error) { clientMessage(error.message); } finally { button.disabled = false; }
+    });
+  }
+
+  const replaceClient = el('nfl-replace-client');
+  if (replaceClient) {
+    replaceClient.addEventListener('change', () => {
+      const chosen = clientItems.find(client => client.id === replaceClient.value);
+      const oldField = el('nfl-replace-old');
+      if (!chosen || !oldField) return;
+      const emails = (chosen.emails || []).map(item => item.email);
+      if (emails.length === 1) oldField.value = emails[0];
+    });
+  }
+
+  const replaceForm = el('nfl-replace-form');
+  if (replaceForm) {
+    replaceForm.addEventListener('submit', async event => {
+      event.preventDefault();
+      const button = el('nfl-replace-button');
+      const oldEmail = el('nfl-replace-old').value.trim();
+      const newEmail = el('nfl-replace-new').value.trim();
+      if (!oldEmail || !newEmail) { clientMessage('Informe o email antigo e o novo.'); return; }
+      button.disabled = true;
+      try {
+        const data = await clientsApi('/replace', {
+          id: replaceClient ? replaceClient.value : '',
+          old_email: oldEmail,
+          new_email: newEmail
+        });
+        el('nfl-replace-old').value = '';
+        el('nfl-replace-new').value = '';
+        await loadClients();
+        await loadReplacements();
+        const notes = [data.message];
+        if (data.skipped && data.skipped.length) {
+          notes.push('Já existia cadastro no serviço: ' + data.skipped.join(', '));
+        }
+        clientMessage(notes.join(' '));
+      } catch (error) { clientMessage(error.message); } finally { button.disabled = false; }
+    });
+  }
+
   paintTabs();
   paintStatus();
+  paintClientTabs();
   if (currentService === 'blocked') {
     try { await loadBlocked(); } catch (error) { blockedItems = []; renderBlocked(); message(error.message); }
+  } else if (currentService === 'clients') {
+    try { await loadClients(); await loadReplacements(); } catch (error) { clientItems = []; renderClients(); clientMessage(error.message); }
   } else {
     try { await load(); } catch (error) { message(error.message); }
   }
