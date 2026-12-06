@@ -293,61 +293,6 @@ def main():
         r = c.post('/api/admin/netflix-links', json={'email': 'antigo-bloqueio@x.com', 'service': 'disney'})
         check('bloqueio antigo barra Disney+', r.status_code == 409, r.status_code)
 
-        print('\n[17] Apagar a lista inteira (botão "Apagar toda a lista")')
-        login_manager(c, 'mgr1')
-        r = c.post('/api/admin/netflix-links', json={'email': 'limpar1@cliente.com', 'service': 'netflix',
-                                                     'client_name': 'Limpar 1'})
-        check('cria link limpar1 netflix', r.status_code == 201, r.get_json())
-        r = c.post('/api/admin/netflix-links', json={'email': 'limpar2@cliente.com', 'service': 'disney',
-                                                     'client_name': 'Limpar 2'})
-        check('cria link limpar2 disney', r.status_code == 201, r.get_json())
-
-        login_principal(c)
-        r = c.post('/api/admin/blocked-emails',
-                   json={'emails': 'limpar1@cliente.com\nlimpar2@cliente.com\nlimpar3@cliente.com'})
-        check('3 emails bloqueados', len(r.get_json()['added']) == 3, r.get_json())
-        total_antes = len(c.get('/api/admin/blocked-emails').get_json()['items'])
-        check('lista tem mais de 3 itens antes de limpar', total_antes >= 3, total_antes)
-
-        print('\n[17.1] Sub-admin não pode limpar')
-        login_manager(c, 'mgr1')
-        r = c.post('/api/admin/blocked-emails/clear', json={})
-        check('403 para sub-admin no /clear', r.status_code == 403, r.status_code)
-
-        print('\n[17.2] Limpar a lista devolve os links')
-        login_principal(c)
-        r = c.post('/api/admin/blocked-emails/clear', json={'restore': True})
-        body = r.get_json()
-        check('/clear responde 200', r.status_code == 200, body)
-        check('apagou todos os itens', body['removed'] == total_antes, (body, total_antes))
-        check('lista ficou vazia', c.get('/api/admin/blocked-emails').get_json()['items'] == [],
-              c.get('/api/admin/blocked-emails').get_json())
-        conn = sqlite3.connect(db_file)
-        voltou = conn.execute(
-            "SELECT service FROM links WHERE email IN ('limpar1@cliente.com','limpar2@cliente.com') "
-            "ORDER BY email").fetchall()
-        conn.close()
-        check('links devolvidos aos painéis', voltou == [('netflix',), ('disney',)], voltou)
-
-        login_manager(c, 'mgr1')
-        r = c.get('/api/admin/netflix-links?service=netflix')
-        emails = [i['email'] for i in r.get_json()['items']]
-        check('limpar1 volta ao painel do mgr1', 'limpar1@cliente.com' in emails, emails)
-
-        print('\n[17.3] Depois de limpar, tudo pode ser bloqueado de novo')
-        login_principal(c)
-        r = c.post('/api/admin/blocked-emails',
-                   json={'emails': 'limpar1@cliente.com', 'services': ['disney']})
-        check('bloqueio novo aceito', r.status_code == 200, r.get_json())
-        items = c.get('/api/admin/blocked-emails').get_json()['items']
-        check('lista tem só 1 item', len(items) == 1, items)
-        check('escopo disney', items[0]['services'] == ['disney'], items)
-        conn = sqlite3.connect(db_file)
-        restou = conn.execute(
-            "SELECT service FROM links WHERE email='limpar1@cliente.com'").fetchall()
-        conn.close()
-        check('netflix do limpar1 continua vinculado', restou == [('netflix',)], restou)
-
     print('\n================ RESUMO ================')
     print('PASS: %d   FAIL: %d' % (passed, failed))
     return 1 if failed else 0

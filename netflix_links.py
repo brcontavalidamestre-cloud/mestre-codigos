@@ -923,36 +923,6 @@ def register_links(app, data_dir, search, search_alls=None):
                        message='Bloqueio agora vale para %s.%s'
                                % (label, ' Vínculos removidos.' if unlinked else ''))
 
-    def restore_archived(conn, email, row):
-        """Devolve ao painel os links guardados quando o email foi bloqueado."""
-        try:
-            archive = json.loads(row['removed_links'] or '[]')
-        except (TypeError, ValueError):
-            archive = []
-        if not isinstance(archive, list):
-            return []
-        restored = []
-        for item in archive:
-            service = normalize_service(item.get('service'))
-            token = str(item.get('token') or '')
-            if not re.fullmatch(r'[A-Za-z0-9_-]{43}', token):
-                continue
-            if conn.execute('SELECT 1 FROM links WHERE email=? AND service=?',
-                            (email, service)).fetchone():
-                continue
-            if conn.execute('SELECT 1 FROM links WHERE digest=?', (digest(token),)).fetchone():
-                continue
-            conn.execute(
-                'INSERT INTO links(email,service,token,digest,created_at,updated_at,last_query,'
-                'owner,client_name,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
-                (email, service, token, digest(token), int(item.get('created_at') or 0),
-                 int(item.get('updated_at') or 0), float(item.get('last_query') or 0),
-                 str(item.get('owner') or ''), str(item.get('client_name') or ''),
-                 int(item.get('expires_at') or 0)))
-            restored.append({'email': email, 'service': service,
-                             'service_name': SERVICES[service]['name']})
-        return restored
-
     @bp.post('/api/admin/blocked-emails/delete')
     @admin_only
     def principal_unblock_emails():
@@ -977,36 +947,33 @@ def register_links(app, data_dir, search, search_alls=None):
                     continue
                 conn.execute('DELETE FROM blocked_emails WHERE email=?', (email,))
                 removed.append(email)
-                if restore:
-                    restored.extend(restore_archived(conn, email, row))
+                if not restore:
+                    continue
+                try:
+                    archive = json.loads(row['removed_links'] or '[]')
+                except (TypeError, ValueError):
+                    archive = []
+                for item in archive if isinstance(archive, list) else []:
+                    service = normalize_service(item.get('service'))
+                    token = str(item.get('token') or '')
+                    if not re.fullmatch(r'[A-Za-z0-9_-]{43}', token):
+                        continue
+                    if conn.execute('SELECT 1 FROM links WHERE email=? AND service=?',
+                                    (email, service)).fetchone():
+                        continue
+                    if conn.execute('SELECT 1 FROM links WHERE digest=?', (digest(token),)).fetchone():
+                        continue
+                    conn.execute(
+                        'INSERT INTO links(email,service,token,digest,created_at,updated_at,last_query,'
+                        'owner,client_name,expires_at) VALUES(?,?,?,?,?,?,?,?,?,?)',
+                        (email, service, token, digest(token), int(item.get('created_at') or 0),
+                         int(item.get('updated_at') or 0), float(item.get('last_query') or 0),
+                         str(item.get('owner') or ''), str(item.get('client_name') or ''),
+                         int(item.get('expires_at') or 0)))
+                    restored.append({'email': email, 'service': service,
+                                     'service_name': SERVICES[service]['name']})
         return jsonify(success=True, removed=removed, restored=restored,
                        message='Emails liberados.' + (' Links anteriores restaurados.' if restored else ''))
-
-    @bp.post('/api/admin/blocked-emails/clear')
-    @admin_only
-    def principal_clear_blocked():
-        """Apaga a lista de bloqueio inteira, para o admin recomeçar do zero.
-
-        Por padrão os links guardados voltam para os clientes (``restore``), então
-        nada é perdido: os clientes recuperam o acesso que tinham antes.
-        """
-        data = request.get_json(silent=True) or {}
-        if not isinstance(data, dict):
-            data = {}
-        restore = bool(data.get('restore', True))
-        with db() as conn:
-            conn.execute('BEGIN IMMEDIATE')
-            rows = conn.execute('SELECT * FROM blocked_emails').fetchall()
-            for row in rows:
-                conn.execute('DELETE FROM blocked_emails WHERE email=?', (row['email'],))
-                if restore:
-                    restore_archived(conn, row['email'], row)
-            total_links = conn.execute('SELECT COUNT(*) FROM links').fetchone()[0]
-        return jsonify(success=True, removed=len(rows), restored=bool(restore),
-                       total_links=total_links,
-                       message=('Lista de bloqueio apagada (%d email(s)).' % len(rows))
-                               + (' Links devolvidos aos clientes.' if restore
-                                  else ' Os links não foram devolvidos.'))
 
     @bp.post('/api/admin/netflix-links/delete')
     @manager_only

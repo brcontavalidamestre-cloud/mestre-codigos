@@ -36,7 +36,7 @@
 
   const css = document.createElement('link');
   css.rel = 'stylesheet';
-  css.href = '/static/netflix-links.css?v=12';
+  css.href = '/static/netflix-links.css?v=11';
   document.head.append(css);
 
   const section = document.createElement('section');
@@ -100,7 +100,6 @@
         </table>
       </div>
       <button id="nfl-blocked-refresh" type="button" class="nfl-secondary">Atualizar lista de bloqueados</button>
-      <button id="nfl-blocked-clear" type="button" class="nfl-danger">Apagar toda a lista de bloqueio</button>
     </div>`;
 
   const main = document.querySelector('.main');
@@ -562,25 +561,6 @@
   if (blockedRefresh) {
     blockedRefresh.onclick = async () => {
       try { await loadBlocked(); message('Lista de bloqueados atualizada.'); } catch (error) { message(error.message); }
-    };
-  }
-  const blockedClear = el('nfl-blocked-clear');
-  if (blockedClear) {
-    blockedClear.onclick = async () => {
-      if (!blockedItems.length) { message('A lista de bloqueio já está vazia.'); return; }
-      const answer = prompt(
-        'Apagar TODOS os ' + blockedItems.length + ' email(s) da lista de bloqueio?\n\n' +
-        'Digite APAGAR para confirmar.\n\n' +
-        'Os links que foram removidos dos clientes voltam para os painéis na hora.');
-      if (answer === null) return;
-      if (answer.trim().toUpperCase() !== 'APAGAR') { message('Cancelado — nada foi apagado.'); return; }
-      blockedClear.disabled = true;
-      try {
-        const data = await blockedApi('/clear', { restore: true });
-        await loadBlocked();
-        message((data.message || 'Lista de bloqueio apagada.') +
-                ' Links no total: ' + (data.total_links ?? '—') + '.');
-      } catch (error) { message(error.message); } finally { blockedClear.disabled = false; }
     };
   }
 
