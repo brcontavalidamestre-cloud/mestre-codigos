@@ -36,7 +36,7 @@
 
   const css = document.createElement('link');
   css.rel = 'stylesheet';
-  css.href = '/static/netflix-links.css?v=10';
+  css.href = '/static/netflix-links.css?v=11';
   document.head.append(css);
 
   const section = document.createElement('section');
@@ -84,11 +84,18 @@
         <label for="nfl-blocked-emails" style="width:100%">Adicionar emails à lista de bloqueio</label>
         <textarea id="nfl-blocked-emails" rows="6" maxlength="60000" required placeholder="bloqueado1@exemplo.com&#10;bloqueado2@exemplo.com" aria-label="Emails a bloquear"></textarea>
         <small style="display:block;width:100%;margin:8px 0;line-height:1.5">Até 200 emails por vez. Use um por linha ou separe por vírgula ou ponto e vírgula.</small>
+        <label for="nfl-blocked-service" style="width:100%">Bloquear em qual serviço?</label>
+        <select id="nfl-blocked-service" style="box-sizing:border-box;padding:12px;background:#101522;color:#fff;border:1px solid #47536d;border-radius:9px;min-width:220px">
+          <option value="all" selected>Netflix e Disney+ (os dois)</option>
+          <option value="netflix">Somente Netflix</option>
+          <option value="disney">Somente Disney+</option>
+        </select>
+        <small style="display:block;width:100%;margin:8px 0;line-height:1.5">Escolhendo um serviço só, o cliente continua com o link do outro serviço.</small>
         <button type="submit" id="nfl-blocked-button">Bloquear emails</button>
       </form>
       <div class="nfl-scroll">
         <table>
-          <thead><tr><th>Email bloqueado</th><th>Bloqueado em</th><th>Cliente desvinculado</th><th>Serviços removidos</th><th>Ações</th></tr></thead>
+          <thead><tr><th>Email bloqueado</th><th>Bloqueado em</th><th>Vale para</th><th>Cliente desvinculado</th><th>Serviços removidos</th><th>Ações</th></tr></thead>
           <tbody id="nfl-blocked-rows"></tbody>
         </table>
       </div>
@@ -370,7 +377,7 @@
     if (!blockedItems.length) {
       const tr = document.createElement('tr');
       const td = document.createElement('td');
-      td.colSpan = 5;
+      td.colSpan = 6;
       td.textContent = 'Nenhum email bloqueado.';
       tr.append(td);
       rows.append(tr);
@@ -386,6 +393,12 @@
       const dateCell = document.createElement('td');
       dateCell.textContent = item.added_at_label || '—';
       tr.append(dateCell);
+
+      const scopeCell = document.createElement('td');
+      scopeCell.textContent = item.services_label || 'Netflix e Disney+';
+      scopeCell.style.fontWeight = '700';
+      scopeCell.style.color = item.all_services ? '#f87171' : '#fbbf24';
+      tr.append(scopeCell);
 
       const clientCell = document.createElement('td');
       clientCell.textContent = item.previous_client_name || '—';
@@ -414,6 +427,31 @@
           message(data.message || 'Email desbloqueado.');
         } catch (error) { message(error.message); } finally { unblock.disabled = false; }
       };
+
+      // Liberar só um serviço, mantendo o outro bloqueado.
+      const otherService = (item.services || []).length === 1
+        ? (item.services[0] === 'netflix' ? 'disney' : 'netflix')
+        : null;
+      if (otherService) {
+        const narrow = document.createElement('button');
+        narrow.type = 'button';
+        narrow.className = 'nfl-secondary';
+        narrow.textContent = 'Liberar ' + byKey[item.services[0]].name;
+        narrow.onclick = async () => {
+          if (!confirm('Liberar somente ' + byKey[item.services[0]].name + ' para ' + item.email +
+                       '? O bloqueio continua em ' + byKey[otherService].name + '.')) return;
+          narrow.disabled = true;
+          try {
+            const data = await blockedApi('/scope', {
+              email: item.email, services: item.services.filter(s => s !== item.services[0])
+            });
+            await loadBlocked();
+            message(data.message || 'Serviço liberado.');
+          } catch (error) { message(error.message); } finally { narrow.disabled = false; }
+        };
+        actions.append(narrow);
+      }
+
       actions.append(unblock);
       tr.append(actions);
       rows.append(tr);
@@ -495,15 +533,21 @@
       const button = el('nfl-blocked-button');
       const raw = el('nfl-blocked-emails').value.trim();
       if (!raw) { message('Informe ao menos um email.'); return; }
-      if (!confirm('Bloquear estes emails? Se algum estiver vinculado a um cliente, o vínculo será removido agora e o link deixará de funcionar.')) return;
+      const scopeValue = el('nfl-blocked-service').value;
+      const scopeServices = scopeValue === 'all' ? ['netflix', 'disney'] : [scopeValue];
+      const scopeLabel = scopeValue === 'all' ? 'Netflix e Disney+'
+        : (scopeValue === 'netflix' ? 'Netflix' : 'Disney+');
+      if (!confirm('Bloquear estes emails em ' + scopeLabel +
+                   '? Se algum estiver vinculado a um cliente nesse serviço, o vínculo será removido agora e o link deixará de funcionar.')) return;
       button.disabled = true;
       try {
-        const data = await blockedApi('', { emails: raw });
+        const data = await blockedApi('', { emails: raw, services: scopeServices });
         el('nfl-blocked-emails').value = '';
         await loadBlocked();
-        const notes = [];
+        const notes = ['bloqueio em ' + scopeLabel];
         if (data.added && data.added.length) notes.push(data.added.length + ' bloqueado(s)');
         if (data.already && data.already.length) notes.push(data.already.length + ' já estava(m) na lista');
+        if (data.updated && data.updated.length) notes.push(data.updated.length + ' bloqueio(s) ampliado(s)');
         if (data.unlinked && data.unlinked.length) {
           notes.push(data.unlinked.length + ' cliente(s) desvinculado(s): ' +
             data.unlinked.map(u => u.email + (u.client_name ? ' (' + u.client_name + ')' : '')).join(', '));

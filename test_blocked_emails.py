@@ -212,6 +212,87 @@ def main():
         check('arquivo do bloqueio guarda o token', bool(archived and archived[0].get('token')),
               (archived or [])[:1])
 
+    # ============ Bloqueio por serviço (Netflix / Disney+ / os dois) ============
+    with app.test_client() as c:
+        print('\n[12] Bloqueio só no Netflix não atinge o Disney+')
+        login_manager(c, 'mgr1')
+        r = c.post('/api/admin/netflix-links', json={'email': 'escopo@cliente.com',
+                                                     'service': 'netflix',
+                                                     'client_name': 'Cliente Escopo'})
+        check('cria link netflix', r.status_code == 201, r.get_json())
+        r = c.post('/api/admin/netflix-links', json={'email': 'escopo@cliente.com',
+                                                     'service': 'disney',
+                                                     'client_name': 'Cliente Escopo'})
+        check('cria link disney', r.status_code == 201, r.get_json())
+
+        login_principal(c)
+        r = c.post('/api/admin/blocked-emails',
+                   json={'emails': 'escopo@cliente.com', 'services': ['netflix']})
+        body = r.get_json()
+        check('bloqueio criado com escopo netflix', r.status_code == 200, body)
+        check('só 1 serviço desvinculado', len(body['unlinked']) == 1, body['unlinked'])
+        check('serviço desvinculado é Netflix',
+              body['unlinked'][0]['services'] == ['Netflix'], body['unlinked'])
+        conn = sqlite3.connect(db_file)
+        restou = conn.execute(
+            "SELECT service FROM links WHERE email='escopo@cliente.com'").fetchall()
+        conn.close()
+        check('link do Disney+ continua vinculado', restou == [('disney',)], restou)
+
+        print('\n[13] Netflix bloqueado / Disney+ liberado')
+        login_manager(c, 'mgr1')
+        r = c.post('/api/admin/netflix-links', json={'email': 'escopo@cliente.com', 'service': 'netflix'})
+        check('netflix recusado 409', r.status_code == 409, r.status_code)
+        check('mensagem cita o serviço Netflix',
+              'Netflix' in (r.get_json().get('message') or ''), r.get_json())
+        r = c.post('/api/admin/netflix-links', json={'email': 'escopo2@cliente.com', 'service': 'disney'})
+        check('outro email no Disney+ é aceito', r.status_code == 201, r.get_json())
+
+        print('\n[14] Ampliar o bloqueio para os dois serviços')
+        login_principal(c)
+        r = c.post('/api/admin/blocked-emails',
+                   json={'emails': 'escopo@cliente.com', 'services': ['netflix', 'disney']})
+        body = r.get_json()
+        check('bloqueio ampliado', r.status_code == 200, body)
+        check('email entra em updated', body['updated'] == ['escopo@cliente.com'], body)
+        check('disney agora desvinculado', len(body['unlinked']) == 1, body['unlinked'])
+        items = c.get('/api/admin/blocked-emails').get_json()['items']
+        item = [i for i in items if i['email'] == 'escopo@cliente.com'][0]
+        check('payload marca bloqueio em todos', item['all_services'] is True, item)
+        check('rótulo "Netflix e Disney+"', item['services_label'] == 'Netflix e Disney+', item)
+        login_manager(c, 'mgr1')
+        r = c.post('/api/admin/netflix-links', json={'email': 'escopo@cliente.com', 'service': 'disney'})
+        check('disney também recusado agora', r.status_code == 409, r.status_code)
+
+        print('\n[15] Reduzir o bloqueio pela rota /scope')
+        login_principal(c)
+        r = c.post('/api/admin/blocked-emails/scope',
+                   json={'email': 'escopo@cliente.com', 'services': ['netflix']})
+        body = r.get_json()
+        check('/scope responde 200', r.status_code == 200, body)
+        check('mensagem: vale para Netflix', 'Netflix' in (body.get('message') or ''), body)
+        items = c.get('/api/admin/blocked-emails').get_json()['items']
+        item = [i for i in items if i['email'] == 'escopo@cliente.com'][0]
+        check('agora só netflix', item['services'] == ['netflix'], item)
+        login_manager(c, 'mgr1')
+        r = c.post('/api/admin/netflix-links', json={'email': 'escopo@cliente.com', 'service': 'disney'})
+        check('disney volta a ser aceito', r.status_code == 201, r.get_json())
+
+        print('\n[16] Bloqueio antigo sem escopo grava em todos os serviços')
+        conn = sqlite3.connect(db_file)
+        conn.execute("INSERT INTO blocked_emails(email,added_at,added_by,services) "
+                     "VALUES('antigo-bloqueio@x.com',1,'admin','')")
+        conn.commit()
+        conn.close()
+        login_principal(c)
+        items = c.get('/api/admin/blocked-emails').get_json()['items']
+        old = [i for i in items if i['email'] == 'antigo-bloqueio@x.com'][0]
+        check('sem escopo = todos os serviços', old['all_services'] is True, old)
+        check('lista os dois serviços', set(old['services']) == {'netflix', 'disney'}, old)
+        login_manager(c, 'mgr2')
+        r = c.post('/api/admin/netflix-links', json={'email': 'antigo-bloqueio@x.com', 'service': 'disney'})
+        check('bloqueio antigo barra Disney+', r.status_code == 409, r.status_code)
+
     print('\n================ RESUMO ================')
     print('PASS: %d   FAIL: %d' % (passed, failed))
     return 1 if failed else 0

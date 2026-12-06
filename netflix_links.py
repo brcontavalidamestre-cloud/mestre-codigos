@@ -177,6 +177,10 @@ def register_links(app, data_dir, search, search_alls=None):
             conn.execute("ALTER TABLE blocked_emails ADD COLUMN previous_services TEXT NOT NULL DEFAULT ''")
         if 'removed_links' not in columns:
             conn.execute("ALTER TABLE blocked_emails ADD COLUMN removed_links TEXT NOT NULL DEFAULT ''")
+        # Vazio = bloqueio em todos os serviços (assim ficam os bloqueios já gravados).
+        # Preenchido ("netflix", "disney" ou "netflix,disney") restringe o bloqueio.
+        if 'services' not in columns:
+            conn.execute("ALTER TABLE blocked_emails ADD COLUMN services TEXT NOT NULL DEFAULT ''")
 
     def rebuild_links_table(conn, columns):
         # Keep a byte copy of the live database right before touching the table.
@@ -356,6 +360,25 @@ def register_links(app, data_dir, search, search_alls=None):
         invalid = [s for s in unique if len(s) > 254 or not re.fullmatch(r'[^\s@]+@[^\s@]+\.[^\s@]+', s)]
         return [s for s in unique if s not in invalid], invalid
 
+    def blocked_services(raw):
+        """Serviços de um bloqueio. Conjunto vazio significa "todos os serviços".
+
+        Aceita lista ou texto separado por vírgula. Nomes desconhecidos são
+        ignorados; se nada sobrar, o bloqueio vale para todos os serviços.
+        """
+        if isinstance(raw, (list, tuple, set)):
+            parts = [str(value) for value in raw]
+        else:
+            parts = re.split(r'[\s,;]+', str(raw or ''))
+        found = {p.strip().lower() for p in parts if p.strip().lower() in SERVICES}
+        return found
+
+    def block_covers(block_services, service):
+        """True quando um bloqueio (texto gravado) atinge o serviço informado."""
+        stored = {s for s in str(block_services or '').split(',') if s in SERVICES}
+        # Sem restrição gravada = bloqueio em todos os serviços (bloqueios antigos).
+        return (not stored) or (service in stored)
+
     def blocked_payload(row):
         keys = row.keys()
 
@@ -368,7 +391,9 @@ def register_links(app, data_dir, search, search_alls=None):
             archive = []
         if not isinstance(archive, list):
             archive = []
-        services = [s for s in str(field('previous_services') or '').split(',') if s]
+        previous = [s for s in str(field('previous_services') or '').split(',') if s]
+        stored = [s for s in str(field('services') or '').split(',') if s in SERVICES]
+        covered = stored or list(SERVICE_ORDER)
         added_at = int(row['added_at'] or 0)
         return {
             'email': row['email'],
@@ -377,7 +402,11 @@ def register_links(app, data_dir, search, search_alls=None):
             'added_by': field('added_by') or 'admin',
             'previous_client_name': field('previous_client_name') or '',
             'previous_owner': field('previous_owner') or '',
-            'previous_services': [SERVICES[s]['name'] for s in services if s in SERVICES],
+            'previous_services': [SERVICES[s]['name'] for s in previous if s in SERVICES],
+            'services': list(covered),
+            'services_label': ('Netflix e Disney+' if set(covered) == set(SERVICE_ORDER)
+                               else ', '.join(SERVICES[s]['name'] for s in SERVICE_ORDER if s in covered)),
+            'all_services': not stored,
             'removed_count': len(archive),
             'restorable': bool(archive),
         }
@@ -609,11 +638,13 @@ def register_links(app, data_dir, search, search_alls=None):
             now = int(time.time())
             expires_at = now + days * 86400 if days else 0
             # Lista de bloqueio do administrador principal: nenhum cliente
-            # (nem o principal) consegue vincular um email que esteja nela.
-            blocked_set = blocked_emails_set(conn, valid)
+            # (nem o principal) consegue vincular um email que esteja nela
+            # para o serviço escolhido no momento do bloqueio.
+            blocked_set = blocked_emails_set(conn, valid, service)
             if blocked_set and not batch:
                 return jsonify(success=False,
-                               message='Este email está na lista de emails bloqueados e não pode ser vinculado a nenhum cliente.'), 409
+                               message='Este email está na lista de emails bloqueados para %s e não pode ser '
+                                       'vinculado a nenhum cliente.' % cfg['name']), 409
             for email in valid:
                 if email in blocked_set:
                     blocked.append(email)
@@ -726,8 +757,11 @@ def register_links(app, data_dir, search, search_alls=None):
             row = conn.execute('SELECT * FROM links WHERE email=? AND service=?', (email, service)).fetchone()
         return jsonify(success=True, item=row_payload(row))
 
-    def blocked_emails_set(conn, emails):
-        """Devolve o subconjunto de ``emails`` que está na lista de bloqueio."""
+    def blocked_emails_set(conn, emails, service=None):
+        """Devolve o subconjunto de ``emails`` bloqueado para o serviço informado.
+
+        ``service=None`` considera qualquer bloqueio (usado em telas gerais).
+        """
         emails = [e for e in emails if e]
         if not emails:
             return set()
@@ -735,8 +769,10 @@ def register_links(app, data_dir, search, search_alls=None):
         for start in range(0, len(emails), 400):
             chunk = emails[start:start + 400]
             marks = ','.join('?' * len(chunk))
-            for row in conn.execute('SELECT email FROM blocked_emails WHERE email IN (' + marks + ')', chunk):
-                found.add(row['email'])
+            for row in conn.execute(
+                    'SELECT email, services FROM blocked_emails WHERE email IN (' + marks + ')', chunk):
+                if service is None or block_covers(row['services'], service):
+                    found.add(row['email'])
         return found
 
     @bp.route('/api/admin/blocked-emails', methods=['GET', 'POST'])
@@ -753,39 +789,139 @@ def register_links(app, data_dir, search, search_alls=None):
         valid, invalid = parse_emails(data.get('emails') if 'emails' in data else data.get('email', ''))
         if not valid:
             return jsonify(success=False, message='Informe ao menos um email válido.', invalid_emails=invalid), 400
-        added, already, unlinked = [], [], []
+        # Serviço do bloqueio: Netflix, Disney+ ou os dois (padrão = os dois).
+        chosen = blocked_services(data.get('services') if 'services' in data
+                                  else data.get('service'))
+        requested = set(chosen) if chosen else set(SERVICE_ORDER)
+        scope = '' if requested == set(SERVICE_ORDER) else ','.join(
+            s for s in SERVICE_ORDER if s in requested)
+        added, already, unlinked, updated = [], [], [], []
         with db() as conn:
             conn.execute('BEGIN IMMEDIATE')
             now = int(time.time())
+
+            def archive_and_unlink(email, services):
+                """Desvincula o cliente dos serviços indicados guardando cópia do link."""
+                targets = [s for s in SERVICE_ORDER if s in services]
+                if not targets:
+                    return [], []
+                rows = conn.execute(
+                    'SELECT * FROM links WHERE email=? AND service IN ('
+                    + ','.join('?' * len(targets)) + ')', [email] + targets).fetchall()
+                if not rows:
+                    return [], []
+                conn.execute('DELETE FROM links WHERE email=? AND service IN ('
+                             + ','.join('?' * len(rows)) + ')',
+                             [email] + [r['service'] for r in rows])
+                archive = [{'service': r['service'], 'token': r['token'],
+                            'created_at': r['created_at'], 'updated_at': r['updated_at'],
+                            'owner': r['owner'], 'client_name': r['client_name'],
+                            'expires_at': r['expires_at'], 'last_query': r['last_query']}
+                           for r in rows]
+                return archive, rows
+
             for email in valid:
-                if conn.execute('SELECT 1 FROM blocked_emails WHERE email=?', (email,)).fetchone():
-                    already.append(email)
+                existing = conn.execute('SELECT * FROM blocked_emails WHERE email=?', (email,)).fetchone()
+                if existing:
+                    stored = {s for s in str(existing['services'] or '').split(',') if s in SERVICES}
+                    # Escopo vazio na tabela = já bloqueado em todos os serviços.
+                    covered = stored or set(SERVICE_ORDER)
+                    if requested <= covered:
+                        already.append(email)
+                        continue
+                    # O novo pedido é mais amplo: amplia o bloqueio e desvincula
+                    # apenas os serviços que ainda não estavam bloqueados.
+                    archive, rows = archive_and_unlink(email, requested - covered)
+                    merged = covered | requested
+                    new_scope = '' if merged == set(SERVICE_ORDER) else ','.join(
+                        s for s in SERVICE_ORDER if s in merged)
+                    try:
+                        old_archive = json.loads(existing['removed_links'] or '[]')
+                    except (TypeError, ValueError):
+                        old_archive = []
+                    if not isinstance(old_archive, list):
+                        old_archive = []
+                    old_prev = {s for s in str(existing['previous_services'] or '').split(',')
+                                if s in SERVICES}
+                    conn.execute(
+                        'UPDATE blocked_emails SET services=?,previous_services=?,removed_links=? '
+                        'WHERE email=?',
+                        (new_scope,
+                         ','.join(sorted(old_prev | {r['service'] for r in rows})),
+                         json.dumps(old_archive + archive, ensure_ascii=False), email))
+                    if rows:
+                        unlinked.append({'email': email,
+                                         'services': [SERVICES[r['service']]['name'] for r in rows
+                                                      if r['service'] in SERVICES],
+                                         'client_name': rows[0]['client_name'] or ''})
+                    updated.append(email)
                     continue
-                links = conn.execute('SELECT * FROM links WHERE email=?', (email,)).fetchall()
-                archive = [{'service': r['service'], 'token': r['token'], 'created_at': r['created_at'],
-                            'updated_at': r['updated_at'], 'owner': r['owner'],
-                            'client_name': r['client_name'], 'expires_at': r['expires_at'],
-                            'last_query': r['last_query']} for r in links]
-                first = links[0] if links else None
+                # Email novo na lista: desvincula só os serviços escolhidos.
+                archive, rows = archive_and_unlink(email, requested)
+                first = rows[0] if rows else None
                 conn.execute(
                     'INSERT INTO blocked_emails(email,added_at,added_by,previous_owner,previous_client_name,'
-                    'previous_services,removed_links) VALUES(?,?,?,?,?,?,?)',
+                    'previous_services,removed_links,services) VALUES(?,?,?,?,?,?,?,?)',
                     (email, now, 'admin',
                      (first['owner'] if first else ''),
                      (first['client_name'] if first else ''),
-                     ','.join(sorted({r['service'] for r in links})),
-                     json.dumps(archive, ensure_ascii=False)))
-                if links:
+                     ','.join(sorted({r['service'] for r in rows})),
+                     json.dumps(archive, ensure_ascii=False), scope))
+                if rows:
                     # Desvincula o cliente: o link deixa de funcionar imediatamente.
                     # A cópia fica guardada na lista de bloqueio e pode ser restaurada.
-                    conn.execute('DELETE FROM links WHERE email=?', (email,))
                     unlinked.append({'email': email,
-                                     'services': [SERVICES[r['service']]['name'] for r in links
+                                     'services': [SERVICES[r['service']]['name'] for r in rows
                                                   if r['service'] in SERVICES],
                                      'client_name': first['client_name'] or ''})
                 added.append(email)
-        return jsonify(success=True, added=added, already=already, unlinked=unlinked, invalid_emails=invalid,
+        return jsonify(success=True, added=added, already=already, updated=updated, unlinked=unlinked,
+                       invalid_emails=invalid, services=[s for s in SERVICE_ORDER if s in requested],
                        message='Emails adicionados à lista de bloqueio.'), 200
+
+    @bp.post('/api/admin/blocked-emails/scope')
+    @admin_only
+    def principal_blocked_scope():
+        """Muda o alcance de um bloqueio já existente (amplia ou reduz os serviços)."""
+        data = request.get_json(silent=True) or {}
+        if not isinstance(data, dict):
+            return jsonify(success=False, message='Dados inválidos.'), 400
+        email = str(data.get('email', '')).strip().lower()
+        if not email:
+            return jsonify(success=False, message='Informe o email.'), 400
+        chosen = blocked_services(data.get('services') if 'services' in data
+                                  else data.get('service'))
+        new_scope = '' if (not chosen or set(chosen) == set(SERVICE_ORDER)) else ','.join(
+            s for s in SERVICE_ORDER if s in chosen)
+        with db() as conn:
+            conn.execute('BEGIN IMMEDIATE')
+            row = conn.execute('SELECT * FROM blocked_emails WHERE email=?', (email,)).fetchone()
+            if not row:
+                return jsonify(success=False, message='Email não está na lista de bloqueio.'), 404
+            stored = {s for s in str(row['services'] or '').split(',') if s in SERVICES}
+            covered = stored or set(SERVICE_ORDER)
+            target = set(chosen) if chosen else set(SERVICE_ORDER)
+            unlinked = []
+            if target - covered:
+                # Ampliando: desvincula dos serviços que passam a ficar bloqueados.
+                targets = [s for s in SERVICE_ORDER if s in (target - covered)]
+                rows = conn.execute(
+                    'SELECT * FROM links WHERE email=? AND service IN ('
+                    + ','.join('?' * len(targets)) + ')', [email] + targets).fetchall()
+                if rows:
+                    conn.execute('DELETE FROM links WHERE email=? AND service IN ('
+                                 + ','.join('?' * len(rows)) + ')',
+                                 [email] + [r['service'] for r in rows])
+                    unlinked = [{'service': r['service'], 'service_name': SERVICES[r['service']]['name']}
+                                for r in rows if r['service'] in SERVICES]
+            conn.execute('UPDATE blocked_emails SET services=? WHERE email=?', (new_scope, email))
+        label = ('Netflix e Disney+' if target == set(SERVICE_ORDER)
+                 else ' e '.join(SERVICES[s]['name'] for s in SERVICE_ORDER if s in target))
+        return jsonify(success=True, email=email,
+                       services=[s for s in SERVICE_ORDER if s in target],
+                       unlinked=unlinked,
+                       message='Bloqueio agora vale para %s.%s'
+                               % (label, ' Vínculos removidos.' if unlinked else ''))
 
     @bp.post('/api/admin/blocked-emails/delete')
     @admin_only
