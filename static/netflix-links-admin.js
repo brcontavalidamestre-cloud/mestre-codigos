@@ -36,7 +36,7 @@
 
   const css = document.createElement('link');
   css.rel = 'stylesheet';
-  css.href = '/static/netflix-links.css?v=13';
+  css.href = '/static/netflix-links.css?v=14';
   document.head.append(css);
 
   const section = document.createElement('section');
@@ -93,6 +93,9 @@
         <small style="display:block;width:100%;margin:8px 0;line-height:1.5">Escolhendo um serviço só, o cliente continua com o link do outro serviço.</small>
         <button type="submit" id="nfl-blocked-button">Bloquear emails</button>
       </form>
+      <label for="nfl-blocked-search" style="margin-top:24px">Pesquisar se o email está na lista</label>
+      <input id="nfl-blocked-search" type="search" placeholder="Digite o email ou parte dele…" autocomplete="off">
+      <div id="nfl-blocked-verdict" role="status" aria-live="polite"></div>
       <div class="nfl-scroll">
         <table>
           <thead><tr><th>Email bloqueado</th><th>Bloqueado em</th><th>Vale para</th><th>Cliente desvinculado</th><th>Serviços removidos</th><th>Ações</th></tr></thead>
@@ -374,6 +377,40 @@
   function renderBlocked() {
     const rows = el('nfl-blocked-rows');
     if (!rows) return;
+    const searchEl = el('nfl-blocked-search');
+    const query = (searchEl ? searchEl.value : '').trim().toLowerCase();
+    const visible = query
+      ? blockedItems.filter(item =>
+          item.email.includes(query) ||
+          String(item.previous_client_name || '').toLowerCase().includes(query))
+      : blockedItems;
+    const verdict = el('nfl-blocked-verdict');
+    if (verdict) {
+      verdict.replaceChildren();
+      verdict.style.fontWeight = '700';
+      verdict.style.margin = '12px 0';
+      if (!query) {
+        verdict.textContent = blockedItems.length
+          ? blockedItems.length + ' email(s) na lista de bloqueio.'
+          : 'A lista de bloqueio está vazia.';
+        verdict.style.color = '#ffe0a3';
+      } else if (blockedItems.some(item => item.email === query)) {
+        const exact = [];
+        blockedItems.forEach(item => {
+          if (item.email === query) exact.push(item.services_label || 'Netflix e Disney+');
+        });
+        verdict.textContent = '🚫 SIM — ' + query + ' está bloqueado (' + exact.join(', ') + ').';
+        verdict.style.color = '#f87171';
+      } else if (visible.length) {
+        verdict.textContent = 'Parecido na lista (' + visible.length + '): ' +
+          visible.map(item => item.email).slice(0, 5).join(', ') +
+          (visible.length > 5 ? '…' : '') + ' — não é o email exato pesquisado.';
+        verdict.style.color = '#fbbf24';
+      } else {
+        verdict.textContent = '✅ NÃO — ' + query + ' não está na lista de bloqueio.';
+        verdict.style.color = '#4ade80';
+      }
+    }
     rows.replaceChildren();
     if (!blockedItems.length) {
       const tr = document.createElement('tr');
@@ -384,7 +421,16 @@
       rows.append(tr);
       return;
     }
-    blockedItems.forEach(item => {
+    if (!visible.length) {
+      const tr = document.createElement('tr');
+      const td = document.createElement('td');
+      td.colSpan = 6;
+      td.textContent = 'Nenhum email bloqueado corresponde a "' + query + '".';
+      tr.append(td);
+      rows.append(tr);
+      return;
+    }
+    visible.forEach(item => {
       const tr = document.createElement('tr');
 
       const emailCell = document.createElement('td');
@@ -555,6 +601,14 @@
         if (data.invalid_emails && data.invalid_emails.length) notes.push('Inválidos: ' + data.invalid_emails.join(', '));
         message(notes.length ? notes.join(' · ') + '.' : 'Nenhuma alteração.');
       } catch (error) { message(error.message); } finally { button.disabled = false; }
+    });
+  }
+  // Pesquisa dentro da lista de bloqueio: filtra e diz se o email está ou não.
+  const blockedSearch = el('nfl-blocked-search');
+  if (blockedSearch) {
+    blockedSearch.addEventListener('input', renderBlocked);
+    blockedSearch.addEventListener('keydown', event => {
+      if (event.key === 'Escape') { blockedSearch.value = ''; renderBlocked(); }
     });
   }
   const blockedRefresh = el('nfl-blocked-refresh');
