@@ -38,7 +38,7 @@
 
   const css = document.createElement('link');
   css.rel = 'stylesheet';
-  css.href = '/static/netflix-links.css?v=16';
+  css.href = '/static/netflix-links.css?v=17';
   document.head.append(css);
 
   const section = document.createElement('section');
@@ -654,6 +654,53 @@
     return best;
   }
 
+  // Quantos emails de cada serviço o cliente tem.
+  function serviceCounts(client) {
+    const counts = { netflix: 0, disney: 0, outros: 0 };
+    (client.emails || []).forEach(item => {
+      const key = String(item.service || '').toLowerCase();
+      if (key === 'netflix') counts.netflix += 1;
+      else if (key === 'disney') counts.disney += 1;
+      else counts.outros += 1;
+    });
+    return counts;
+  }
+
+  function countsLabel(counts) {
+    const parts = [];
+    if (counts.netflix) parts.push('Netflix: ' + counts.netflix);
+    if (counts.disney) parts.push('Disney+: ' + counts.disney);
+    if (counts.outros) parts.push('Outros: ' + counts.outros);
+    return parts.join(' · ');
+  }
+
+  // Desenha as contagens como etiquetas coloridas na célula.
+  function paintServiceBadges(cell, counts) {
+    cell.replaceChildren();
+    const total = counts.netflix + counts.disney + counts.outros;
+    if (!total) { cell.textContent = '—'; cell.style.color = '#9ca3af'; return; }
+    [['netflix', 'Netflix', '#e24b68', counts.netflix],
+     ['disney', 'Disney+', '#3b8ff0', counts.disney]].forEach(row => {
+      const [key, name, color, qty] = row;
+      if (!qty) return;
+      const badge = document.createElement('span');
+      badge.style.cssText = 'display:inline-block;margin:2px 6px 2px 0;padding:4px 10px;'
+        + 'border-radius:999px;font-size:0.85rem;font-weight:700;white-space:nowrap;'
+        + 'border:1px solid ' + color + ';color:' + color + ';background:' + color + '1a;';
+      badge.textContent = name + ' ' + qty;
+      badge.title = qty + (qty === 1 ? ' email ' : ' emails ') + name;
+      cell.append(badge);
+    });
+    if (counts.outros) {
+      const badge = document.createElement('span');
+      badge.style.cssText = 'display:inline-block;margin:2px 6px 2px 0;padding:4px 10px;'
+        + 'border-radius:999px;font-size:0.85rem;font-weight:700;border:1px solid #6b7280;'
+        + 'color:#9ca3af;background:#6b72801a;';
+      badge.textContent = 'Outros ' + counts.outros;
+      cell.append(badge);
+    }
+  }
+
   // Clientes expandidos: os emails só aparecem quando o usuário clica.
   const expandedClients = new Set();
 
@@ -674,9 +721,18 @@
     const summary = el('nfl-clients-summary');
     if (summary) {
       const totalEmails = clientItems.reduce((acc, c) => acc + (c.emails || []).length, 0);
+      const totals = { netflix: 0, disney: 0, outros: 0 };
+      clientItems.forEach(client => {
+        const counts = serviceCounts(client);
+        totals.netflix += counts.netflix;
+        totals.disney += counts.disney;
+        totals.outros += counts.outros;
+      });
+      const totalsLabel = countsLabel(totals);
       summary.textContent = clientItems.length
         ? clientItems.length + (clientItems.length === 1 ? ' cliente · ' : ' clientes · ')
           + totalEmails + (totalEmails === 1 ? ' email no total' : ' emails no total')
+          + (totalsLabel ? ' (' + totalsLabel + ')' : '')
           + (query ? ' · ' + visible.length + ' exibido(s)' : '')
           + ' · clique em "▼" para ver os emails'
         : '';
@@ -730,8 +786,7 @@
       tr.append(emailsCell);
 
       const servicesCell = document.createElement('td');
-      const unique = [...new Set((client.emails || []).map(item => item.service_name))];
-      servicesCell.textContent = unique.length ? unique.join(', ') : '—';
+      paintServiceBadges(servicesCell, serviceCounts(client));
       tr.append(servicesCell);
 
       const dueCell = document.createElement('td');
@@ -794,7 +849,9 @@
     const sub = document.createElement('span');
     sub.style.cssText = 'color:#9ca3af;font-size:0.9rem';
     const total = (client.emails || []).length;
+    const split = countsLabel(serviceCounts(client));
     sub.textContent = total + (total === 1 ? ' email' : ' emails')
+      + (split ? ' (' + split + ')' : '')
       + (client.notes ? ' · ' + client.notes : '');
 
     const addBtn = document.createElement('button');
@@ -992,9 +1049,11 @@
       } else {
         shown.forEach(item => tbody.append(buildRow(item)));
       }
-      counter.textContent = q
+      const splitAll = countsLabel(serviceCounts({ emails: all }));
+      counter.textContent = (q
         ? shown.length + ' de ' + all.length + ' email(s)'
-        : all.length + ' email(s) no total';
+        : all.length + ' email(s) no total')
+        + (splitAll ? ' (' + splitAll + ')' : '');
       listWrap.hidden = !all.length;
     }
 
